@@ -142,6 +142,71 @@ describe('resolveTranslateSource — origin-lang single-hop', () => {
     expect(r).toMatchObject({ status: 'ok', sourceRef: 'opensubtitles:7', sourceLangName: '英文' })
   })
 
+  // ── R28（2026-10-23）：抽取失败必须继续走抓取腿 ──────────────────────────────
+  // 动机：媒体库在 4.2 MB/s 的夸克 FUSE 上，抽取平均 7.4 GB 的文件要 ~30 分钟，
+  // 而 EXTRACT_TIMEOUT_MS=300s ⇒ 抽取几乎必然返回 null。原实现 null 即 return
+  // extract-failed，于是 fetchSourceSub 那条腿**永远走不到**，翻译从不启动（第 N-10 轮追踪）。
+  it('R28:origin=en 有 eng 内嵌轨但抽取失败 → **回落抓取腿**取到源，而不是 extract-failed', async () => {
+    const fetchSourceSub = vi.fn(async () => ({ srtText: 'Hello', sourceRef: 'opensubtitles:42' }))
+    const r = await resolveTranslateSource({
+      originLang: 'en',
+      videoPath: '/m/x.mkv',
+      deps: baseDeps({
+        probe: async () => [{ lang: 'eng', codec: 'subrip', isImageBased: false }],
+        extract: async () => null,     // 超时
+        fetchSourceSub,
+      }),
+    })
+    expect(fetchSourceSub).toHaveBeenCalledTimes(1)
+    expect(r).toMatchObject({ status: 'ok', sourceRef: 'opensubtitles:42', sourceLangName: '英文' })
+  })
+
+  it('R28:origin=ja 有 jpn 内嵌轨但抽取失败 → 回落抓取腿，取到的仍是**日文**（R18 语言单跳不破）', async () => {
+    const fetchSourceSub = vi.fn(async () => ({ srtText: 'こんにちは', sourceRef: 'jimaku:7' }))
+    const r = await resolveTranslateSource({
+      originLang: 'ja',
+      videoPath: '/m/x.mkv',
+      deps: baseDeps({
+        probe: async () => [{ lang: 'jpn', codec: 'ass', isImageBased: false }],
+        extract: async () => null,
+        fetchSourceSub,
+      }),
+    })
+    expect(r).toMatchObject({ status: 'ok', sourceRef: 'jimaku:7', sourceLangName: '日文' })
+    // 关键：换的是渠道，不是语言——绝不许因此拿到英文源
+    expect(JSON.stringify(r)).not.toMatch(/英文|opensubtitles/)
+  })
+
+  it('R28 边界:两条腿都空 → extract-failed，且 reason 说明**两条都试过**（不许只提抽取）', async () => {
+    const r = await resolveTranslateSource({
+      originLang: 'en',
+      videoPath: '/m/x.mkv',
+      deps: baseDeps({
+        probe: async () => [{ lang: 'eng', codec: 'subrip', isImageBased: false }],
+        extract: async () => null,
+        fetchSourceSub: async () => null,
+      }),
+    })
+    expect(r.status).toBe('extract-failed')
+    if (r.status === 'extract-failed') {
+      expect(r.reason).toMatch(/extract/i)
+      expect(r.reason).toMatch(/downloadable|fetch/i)   // 必须提到抓取腿也试过了
+    }
+  })
+
+  it('R28 不改变失败状态集:没有 fetchSourceSub 注入时，抽取失败仍是 extract-failed', async () => {
+    const r = await resolveTranslateSource({
+      originLang: 'en',
+      videoPath: '/m/x.mkv',
+      deps: {
+        probe: async () => [{ lang: 'eng', codec: 'subrip', isImageBased: false }],
+        extract: async () => null,
+        // 刻意不给 fetchSourceSub
+      },
+    })
+    expect(r.status).toBe('extract-failed')
+  })
+
   // R18 的结构性断言:兜底一旦被重新引入,sourceRef 的 'fallback:' 前缀是它唯一的物理痕迹。
   // 这条盯住实现文件本身,防止有人在别的分支上重造一个新的兜底出口。
   it('R18:resolveSource.ts 里不再存在任何 fallback: sourceRef 前缀', () => {

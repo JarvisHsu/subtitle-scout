@@ -62,8 +62,22 @@ export async function resolveTranslateSource(args: {
     const jaIdx = tracks.findIndex((t) => !t.isImageBased && isJaTrack(t))
     if (jaIdx >= 0) {
       const srt = await args.deps.extract(args.videoPath, jaIdx)
-      if (srt == null) return { status: 'extract-failed', reason: 'ja embedded extract failed' }
-      return { status: 'ok', srtText: srt, sourceRef: `embedded:s:${jaIdx}`, sourceLangName: '日文' }
+      if (srt != null) {
+        return { status: 'ok', srtText: srt, sourceRef: `embedded:s:${jaIdx}`, sourceLangName: '日文' }
+      }
+      // 🔴 R28（2026-10-23）：**抽取失败 ≠ 没有日文源——换渠道，不换语言。**
+      // 与 R18 不冲突：R18 禁止的是 **ja→eng 的语言降级**；这里拿到的仍是**日文**源，
+      // 只是从"抽内嵌"换成"抓外源"。语言单跳规则原样保留。
+      // 生产动机（第 N-9/N-10 轮实测）：媒体库在夸克 FUSE 上，实测 **4.2 MB/s**，
+      // 而抽取要顺序读整个文件（有内嵌轨的文件平均 7455 MB ⇒ 约 30 分钟），
+      // 超时却只有 300s ⇒ **抽取几乎必然失败**。原来失败即返回 `extract-failed`，
+      // 于是永远走不到 fetchSourceSub 那条腿，翻译连"下载现成字幕"的机会都没有。
+      const fetchedFallback = args.deps.fetchSourceSub ? await args.deps.fetchSourceSub(args.videoPath) : null
+      if (fetchedFallback) {
+        return { status: 'ok', srtText: fetchedFallback.srtText, sourceRef: fetchedFallback.sourceRef, sourceLangName: '日文' }
+      }
+      // 两条腿都空才报 extract-failed，且 reason 说明两条都试过了（不许只提抽取）。
+      return { status: 'extract-failed', reason: 'ja embedded extract failed and no downloadable Japanese source' }
     }
     if (args.deps.fetchSourceSub) {
       const fetched = await args.deps.fetchSourceSub(args.videoPath)
@@ -91,8 +105,18 @@ export async function resolveTranslateSource(args: {
     const enIdx = tracks.findIndex((t) => !t.isImageBased && isEnTrack(t))
     if (enIdx >= 0) {
       const srt = await args.deps.extract(args.videoPath, enIdx)
-      if (srt == null) return { status: 'extract-failed', reason: 'eng embedded extract failed' }
-      return { status: 'ok', srtText: srt, sourceRef: `embedded:s:${enIdx}`, sourceLangName: '英文' }
+      if (srt != null) {
+        return { status: 'ok', srtText: srt, sourceRef: `embedded:s:${enIdx}`, sourceLangName: '英文' }
+      }
+      // 🔴 R28（2026-10-23）：抽取失败就**继续走抓取腿**，理由同 ja 分支。
+      // 这是本文件里最要命的一处短路：媒体库在 4.2 MB/s 的夸克挂载上，
+      // 抽取一个平均 7.4 GB 的文件要 ~30 分钟，而超时 300s ⇒ 必然 null。
+      // 若不回落，`extract-failed` 会让每个"有英轨 + 抽取超时"的文件永久卡死。
+      const fetchedFallback = args.deps.fetchSourceSub ? await args.deps.fetchSourceSub(args.videoPath) : null
+      if (fetchedFallback) {
+        return { status: 'ok', srtText: fetchedFallback.srtText, sourceRef: fetchedFallback.sourceRef, sourceLangName: '英文' }
+      }
+      return { status: 'extract-failed', reason: 'eng embedded extract failed and no downloadable English source' }
     }
     if (args.deps.fetchSourceSub) {
       const fetched = await args.deps.fetchSourceSub(args.videoPath)
