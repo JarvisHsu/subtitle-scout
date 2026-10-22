@@ -380,6 +380,34 @@ describe('runSubtitleWorkDir（死循环修复回写）', () => {
     }
   })
 
+  it('🔴🔴 R27：超时导致的 unsolvable 停牌写 +1 天（不是 +7 天）', async () => {
+    // 生产实证（本战役第 N-7 轮 run 465）：点一次「立即重试」→ 300s 撞预算上限超时 →
+    // 该行被写成 sub_attempt=9 / last_error=sub:timeout / recheck_after=+7 天
+    // ⇒ 用户点一次重试，失败时反而把文件又推远一周。
+    // 超时 = 预算烧光 = 没能回答"有没有字幕"，对存在性零信息，与 retry-later 同类。
+    const p = item.files[0].path
+    // 额度已在阈值上（7）：超时走 unanswered 不折算，attempt 保持 7 ⇒ 直接进停牌分流。
+    db.prepare('UPDATE files SET sub_attempt = 7, sub_retry_streak = 0, translatable = 0 WHERE path = ?').run(p)
+    const worker = async () => { throw Object.assign(new Error('aborted'), { name: 'TimeoutError' }) }
+    await runSubtitleWorkDir(db, worker as any, item, 'zh')
+    expect(subStatusOf(db, p)).toBe('unsolvable')
+    const row = db.prepare('SELECT recheck_after, last_error FROM files WHERE path = ?').get(p) as any
+    expect(row.last_error).toBe('sub:timeout')
+    expect(row.recheck_after).toBeGreaterThan(Date.now() + 0.5 * 24 * 60 * 60 * 1000)
+    expect(row.recheck_after).toBeLessThan(Date.now() + 1.5 * 24 * 60 * 60 * 1000)
+  })
+
+  it('🔴 R27：一次超时**不**单独吃满一次额度（走 streak 折算，与 retry-later 同口径）', async () => {
+    // 这条钉的是"额度口径也变了"这件事的一半——只把时间窗改小、额度照旧每次算 1 次，
+    // 会让"5 分钟跑空一次"等价于"确认这片没有字幕一次"，那是另一种失真。
+    const p = item.files[0].path
+    db.prepare('UPDATE files SET sub_attempt = 3, sub_retry_streak = 0, translatable = NULL WHERE path = ?').run(p)
+    const worker = async () => { throw Object.assign(new Error('aborted'), { name: 'TimeoutError' }) }
+    await runSubtitleWorkDir(db, worker as any, item, 'zh')
+    expect(subAttemptOf(db, p)).toBe(3)      // 未达折算上限 → 额度不动
+    expect(retryStreakOf(db, p)).toBe(1)     // 但 streak 记账
+  })
+
   it('🔴 其它抛错 → 也回写（不能死循环）', async () => {
     const worker = async () => { throw new Error('sandbox assertion failed') }
     await runSubtitleWorkDir(db, worker as any, item, 'zh')

@@ -723,7 +723,19 @@ export async function runSubtitleWorkDir(
     // B-3：catch-all——超时 vs 其它抛错都回写（不能死循环）
     const isTimeout = (e as Error | undefined)?.name === 'TimeoutError'
     const reason = isTimeout ? 'timeout' : String(e).slice(0, 100)
-    for (const f of item.files) bump(f, reason)
+    // 🔴 R27（2026-10-23）：**超时归"静默"（'unanswered'），不归"信息性失败"**。
+    // 论证：批量超时 = 预算烧光 = agent **没能回答"有没有字幕"**，它对存在性零信息，
+    // 与 retry-later（源站限流/5xx）是同一类。按 'attempted' 记，等于把"没跑完"
+    // 当成"搜过确实没有"，于是拿满 7 天停牌。
+    // 生产实证（第 N-7 轮 run 465）：我点一次「立即重试」，任务 300s 撞预算上限超时，
+    // 该行被写成 sub_attempt=9 / last_error=sub:timeout / recheck_after=+7 天
+    // ⇒ **用户点一次重试，失败时反而把文件又推远一周**。
+    // 归入 unanswered 后有两处**同时**变化，都要说清楚，不能只说成"时间窗":
+    //   ① 停牌复查：R26 的"静默停牌按天复查"自动覆盖它（+1 天而非 +7 天）；
+    //   ② 额度口径：从"每次超时算 1 次"变成"每 RETRY_LATER_STREAK_CAP 次折算 1 次"
+    //      ——与 retry-later 完全一致。这是有意的：5 分钟跑空一次，不该等于
+    //      "确认这片没有字幕"一次。真正卡死的片源仍会按折算收敛，不会永不进停牌。
+    for (const f of item.files) bump(f, reason, isTimeout ? 'unanswered' : 'attempted')
     console.error(`[subtitle-scheduler] ${item.title} ${isTimeout ? '超时' : '抛错'}: ${reason}`)
     recordRun('error', `${item.title} ${isTimeout ? '超时' : '抛错'}: ${reason}`)
     return null
