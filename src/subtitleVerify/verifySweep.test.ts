@@ -4,6 +4,7 @@ import { LibraryRepo } from '../v2/libraryRepo.js'
 import { SubtitleVerifyRepo } from '../v2/subtitleVerifyRepo.js'
 import {
   selectVerifyCandidates,
+  selectVerifyCandidatesFromFiles,
   runVerifySweep,
   VERIFY_SWEEP_MAX_ITEMS,
   VERIFY_SWEEP_BUDGET_MS,
@@ -176,6 +177,83 @@ describe('verifySweep', () => {
         subtitlePath: '/media/ep1.zh-Hans.srt', subtitleHash: 'h', checkedAt: 1,
       })
       expect(selectVerifyCandidates(db, 10).map((c) => c.itemId)).toEqual(['ep2'])
+    })
+  })
+
+  // ── v2 候选查询（2026-10-26，rounds.md S-6/S-7）─────────────────────────────
+  // 生产实测：旧查询 JOIN 的 episodes/movies/subtitles 三张表各 0 行，选候选恒为 0 条，
+  // 整套时间轴校验从未跑过一次。这一个读 `files`，288 个 covered 才是真候选池。
+  describe('selectVerifyCandidatesFromFiles（v2：读 files）', () => {
+    const seedFile = (p: string, subStatus: string | null, sidecarLangs: string | null): number => {
+      const r = db
+        .prepare(`INSERT INTO files (path, dir, filename, size, mtime, updated_at, sub_status, sidecar_langs) VALUES (?,?,?,?,?,?,?,?)`)
+        .run(p, p.replace(/\/[^/]+$/, ''), p.split('/').pop()!, 1000, 1000, 1000, subStatus, sidecarLangs)
+      return Number(r.lastInsertRowid)
+    }
+    const resolveSidecar = (videoPath: string, langs: string | null): string | null =>
+      langs && langs !== '[]' && langs !== '' ? videoPath.replace(/\.[^.]+$/, '') + '.zh-Hans.srt' : null
+
+    it('旧表全空也能从 files 选出候选（这正是生产里恒为 0 的那条路）', () => {
+      seedFile('/m/a.mkv', 'covered', '["zh-Hans"]')
+      seedFile('/m/b.mkv', 'covered', '["zh-Hans"]')
+      // 旧查询在这份库上返回 0 条 —— 与本轮生产实测一致
+      expect(selectVerifyCandidates(db, 10)).toEqual([])
+      const got = selectVerifyCandidatesFromFiles(db, 10, resolveSidecar)
+      expect(got.map((c) => c.videoPath).sort()).toEqual(['/m/a.mkv', '/m/b.mkv'])
+      expect(got[0]!.subtitlePath).toMatch(/\.zh-Hans\.srt$/)
+    })
+
+    it('只选 covered：unsolvable / NULL 不选', () => {
+      seedFile('/m/ok.mkv', 'covered', '["zh-Hans"]')
+      seedFile('/m/no.mkv', 'unsolvable', '["zh-Hans"]')
+      seedFile('/m/nul.mkv', null, '["zh-Hans"]')
+      const got = selectVerifyCandidatesFromFiles(db, 10, resolveSidecar)
+      expect(got.map((c) => c.videoPath)).toEqual(['/m/ok.mkv'])
+    })
+
+    it('没有可解析的外挂字幕 → 跳过，且不占批次额度（不该像"已检过"那样被永久排除）', () => {
+      seedFile('/m/skip.mkv', 'covered', '[]')
+      seedFile('/m/real.mkv', 'covered', '["zh-Hans"]')
+      const got = selectVerifyCandidatesFromFiles(db, 1, resolveSidecar)
+      expect(got).toHaveLength(1)
+      expect(got[0]!.videoPath).toBe('/m/real.mkv')
+    })
+
+    it('subtitle_verify 已有结论的条目不再选（稳态成本压到近零）', () => {
+      const id = seedFile('/m/done.mkv', 'covered', '["zh-Hans"]')
+      db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, score, reference_tier, subtitle_path, subtitle_hash, checked_at, detail) VALUES (?,?,?,?,?,?,?,?)`)
+        .run(String(id), 'aligned', 0.9, 'embedded', '/m/done.zh-Hans.srt', 'h', 1000, 'seeded')
+      expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar)).toEqual([])
+    })
+
+    it('批次上限与 limit<=0 同旧口径', () => {
+      for (let i = 0; i < 5; i++) seedFile(`/m/f${i}.mkv`, 'covered', '["zh-Hans"]')
+      expect(selectVerifyCandidatesFromFiles(db, 3, resolveSidecar)).toHaveLength(3)
+      expect(selectVerifyCandidatesFromFiles(db, 0, resolveSidecar)).toEqual([])
+      expect(selectVerifyCandidatesFromFiles(db, -1, resolveSidecar)).toEqual([])
+    })
+
+    it('resolveSidecar 抛错 → 该条跳过，不炸整批', () => {
+      seedFile('/m/boom.mkv', 'covered', '["zh-Hans"]')
+      seedFile('/m/fine.mkv', 'covered', '["zh-Hans"]')
+      const got = selectVerifyCandidatesFromFiles(db, 10, (v, l) => {
+        if (v.includes('boom')) throw new Error('fuse hang')
+        return resolveSidecar(v, l)
+      })
+      expect(got.map((c) => c.videoPath)).toEqual(['/m/fine.mkv'])
+    })
+
+    it('runVerifySweep：注入 resolveSidecar 才走 v2 查询（不注入保持旧行为）', async () => {
+      seedFile('/m/x.mkv', 'covered', '["zh-Hans"]')
+      const verify = vi.fn(async () => outcome())
+      // 不注入 → 旧查询 → 0 候选 → verify 零调用
+      const r1 = await runVerifySweep(makeDeps({ verify }))
+      expect(verify).not.toHaveBeenCalled()
+      expect(r1.checked).toBe(0)
+      // 注入 → v2 查询 → 真跑一条
+      const r2 = await runVerifySweep(makeDeps({ verify, resolveSidecar }))
+      expect(verify).toHaveBeenCalledTimes(1)
+      expect(r2.checked).toBe(1)
     })
   })
 

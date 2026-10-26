@@ -131,8 +131,7 @@ export interface VerifyCandidate {
 }
 
 /** 最小 DB 接口（只要能 prepare，同 daemon 既有的 lib.db 用法）。 */
-export interface SweepDb {
-  prepare(sql: string): {
+export interface SweepDb {  prepare(sql: string): {
     all(...params: unknown[]): unknown[]
     get(...params: unknown[]): unknown
     run(...params: unknown[]): unknown
@@ -219,6 +218,58 @@ export function selectVerifyCandidates(db: SweepDb, limit: number): VerifyCandid
   return out
 }
 
+/**
+ * 选候选（**v2 schema：读 `files`**，不再读已停写的 episodes/movies/subtitles）。
+ *
+ * ## 为什么必须要有这一个（2026-10-26 生产实测，见 rounds.md S-6）
+ *
+ * `selectVerifyCandidates` 的 SQL JOIN 的 `episodes` / `movies` / `subtitles` 三张表在生产里
+ * **各 0 行**（已随 files/works 迁移停写）。我把那句 SQL 原样在生产库上跑过：选出 **0 条**，
+ * 而同期 `files` 里 `sub_status='covered'` 有 **288 行**。
+ * ⇒ 整套时间轴校验因此**从未在生产跑过一次**（`subtitle_verify` 0 行）。
+ * ⇒ 光把 `runVerifySweep` 接进 daemon 是不够的，必须先有能选出候选的查询。
+ *
+ * ## 为什么侧边字幕路径要注入
+ *
+ * 库里只有 `files.sidecar_langs`（标签数组），**没有字幕文件的完整路径**，必须由调用方按
+ * `<basename>.<tag>.<ext>` 构造并确认存在。做成注入点而不是在此直接 `fs.stat`，理由：
+ *  · 本模块至今是「纯 SQL + 注入依赖」，33 条测试全都不需要真实文件；
+ *  · 云盘上一次 stat 就是一次网络往返，策略（只试两种扩展名 / 走缓存 / 加超时）应由调用方定。
+ *
+ * `resolveSidecar` 返回 null = 这个条目没有可验的外挂字幕 → **跳过、不占批次额度**
+ * （它不该像"已检过"那样被永久排除，下次有新字幕时仍应可选）。
+ */
+export function selectVerifyCandidatesFromFiles(
+  db: SweepDb,
+  limit: number,
+  resolveSidecar: (videoPath: string, sidecarLangs: string | null) => string | null,
+): VerifyCandidate[] {
+  if (limit <= 0) return []
+  const rows = db
+    .prepare(
+      `SELECT CAST(f.id AS TEXT) AS item_id, f.path AS video_path, f.sidecar_langs AS sidecar_langs
+         FROM files f
+         LEFT JOIN subtitle_verify v ON v.item_id = CAST(f.id AS TEXT)
+        WHERE f.sub_status = 'covered' AND v.item_id IS NULL
+        ORDER BY f.id`,
+    )
+    .all() as Array<{ item_id: string; video_path: string; sidecar_langs: string | null }>
+
+  const out: VerifyCandidate[] = []
+  for (const r of rows) {
+    if (out.length >= limit) break
+    let subtitlePath: string | null = null
+    try {
+      subtitlePath = resolveSidecar(r.video_path, r.sidecar_langs)
+    } catch {
+      subtitlePath = null
+    }
+    if (!subtitlePath) continue
+    out.push({ itemId: r.item_id, videoPath: r.video_path, subtitlePath })
+  }
+  return out
+}
+
 export interface VerifySweepDeps {
   db: SweepDb
   repo: SubtitleVerifyRepo
@@ -233,6 +284,12 @@ export interface VerifySweepDeps {
   budgetMs?: number
   /** 单条目超时，默认 VERIFY_SWEEP_ITEM_TIMEOUT_MS。 */
   itemTimeoutMs?: number
+  /**
+   * 注入即启用 **v2 候选查询**（`selectVerifyCandidatesFromFiles`，读 `files`）。
+   * 不注入 = 保持旧行为（读 episodes/movies/subtitles，在生产上恒为 0 条）。
+   * 灰度靠这一个开关，而不是改旧函数的契约——旧函数仍有 15 条测试钉着它的历史语义。
+   */
+  resolveSidecar?: (videoPath: string, sidecarLangs: string | null) => string | null
 }
 
 export interface VerifySweepResult {
@@ -272,7 +329,10 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
   const itemTimeoutMs = deps.itemTimeoutMs ?? VERIFY_SWEEP_ITEM_TIMEOUT_MS
   const result: VerifySweepResult = { checked: 0, skipped: 0, failed: 0, budgetSkipped: 0 }
 
-  const candidates = selectVerifyCandidates(deps.db, maxItems)
+  // v2 候选查询（注入 resolveSidecar 即启用）。不注入时保持旧行为，见 VerifySweepDeps 的说明。
+  const candidates = deps.resolveSidecar
+    ? selectVerifyCandidatesFromFiles(deps.db, maxItems, deps.resolveSidecar)
+    : selectVerifyCandidates(deps.db, maxItems)
   if (candidates.length === 0) return result
 
   const startedAt = deps.now()
