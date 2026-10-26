@@ -81,6 +81,11 @@ export interface VerifySubtitleOpts {
   loadOurSpans?: (path: string) => Promise<SpeechSpan[] | null>
   detect?: (ref: readonly SpeechSpan[], ours: readonly SpeechSpan[]) => AlignDetectResult
   hashSubtitle?: (path: string) => Promise<string | null>
+  /**
+   * S-10：跳过参考源 ① 内嵌轨层（见 referenceSource.ts 的 `skipEmbeddedTier`）。
+   * 只有**默认实现**会读它——若调用方注入了自己的 `findReference`，那个实现自己负责策略。
+   */
+  skipEmbeddedTier?: boolean
 }
 
 /** 无法验证的统一构造口。**三个内部字段一律清空**（除已知的 tier/hash）：
@@ -101,7 +106,8 @@ export async function verifySubtitleAlignment(
   opts?: VerifySubtitleOpts,
 ): Promise<VerifyOutcome> {
   const findReference = opts?.findReference
-    ?? ((v: string, s: string) => defaultFindReferenceSource(v, s))
+    ?? ((v: string, s: string) =>
+      defaultFindReferenceSource(v, s, { skipEmbeddedTier: opts?.skipEmbeddedTier === true }))
   const loadOurSpans = opts?.loadOurSpans ?? defaultLoadSpans
   const detect = opts?.detect ?? defaultDetectOffset
   const hashSubtitle = opts?.hashSubtitle ?? defaultHashSubtitleContent

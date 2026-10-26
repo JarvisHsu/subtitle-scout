@@ -136,6 +136,20 @@ export interface FindReferenceSourceOpts {
   /** 单调时钟，用于 ① 层总预算计时。默认 Date.now；测试注入假时钟以免依赖真实耗时
    *  （靠 sleep 把测试跑满 60s 是不可接受的）。 */
   now?: () => number
+  /**
+   * S-10（2026-10-26）：**跳过 ① 内嵌轨层**，直接用 ② 同目录字幕。
+   *
+   * 这不是"优化"，是**部署环境决定的口径**：① 层要 `ffmpeg` 顺序读完整个视频文件才能抽全
+   * 内嵌轨。本仓 v1 的预算（EMBEDDED_TOTAL_BUDGET_MS=60s、单轨 5 分钟）是按**局域网 CIFS
+   * 实测 8 秒**定的；而生产媒体在夸克 FUSE 上实测 **4.2 MB/s**、平均文件 **7.4 GB**
+   * ⇒ 抽一次约 **30 分钟**，比整轮巡检预算（8 分钟）还长一个量级。
+   *
+   * 跳过时 detail 会写明 `tier1 skipped by policy`——**必须留痕**，否则事后排障无法区分
+   * "这片子没有内嵌轨"、"抽取失败"与"策略压根没试"。
+   *
+   * ⚠️ 只影响**本函数**的顺序，不影响 `shiftTiming` 的平移能力；也不改变三值判读阈值。
+   */
+  skipEmbeddedTier?: boolean
 }
 
 /** 把已解码文本解析成 cue、以及 cue → SpeechSpan 的剥离，都在 ./subtitleSpans.ts
@@ -433,7 +447,11 @@ export async function findReferenceSource(
   // 而那批 touched 断言正是守着后者。
   const targetCueCount = await loadOurCueCount(ourSubtitlePath)
 
-  const embedded = await tryEmbedded(videoPath, probeEmbedded, extractEmbedded, now, targetCueCount)
+  // S-10：按部署代价策略跳过 ① 层（云盘上抽一次约 30 分钟，见 skipEmbeddedTier 的论证）。
+  // 跳过时保留与 tryEmbedded 同形的 note，让 detail 能如实区分"没试"与"试了没成"。
+  const embedded = opts?.skipEmbeddedTier === true
+    ? { hit: null as Candidate | null, note: 'tier1 skipped by policy' }
+    : await tryEmbedded(videoPath, probeEmbedded, extractEmbedded, now, targetCueCount)
   if (embedded.hit !== null) {
     return {
       tier: 'embedded',

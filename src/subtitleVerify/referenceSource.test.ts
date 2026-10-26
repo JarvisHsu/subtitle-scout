@@ -179,6 +179,40 @@ describe('findReferenceSource — ① 内嵌字幕轨', () => {
     expect(result!.spans).toHaveLength(30)
   })
 
+  // ── S-10（2026-10-26）：按部署代价跳过 ① 层 ────────────────────────────────
+  // 生产媒体在夸克 FUSE 上实测 4.2 MB/s、平均文件 7.4 GB ⇒ 抽一次内嵌轨约 30 分钟，
+  // 比整轮巡检预算（8 分钟）还长一个量级。开关打开时**一次都不许探测/抽取**。
+  it('S-10：skipEmbeddedTier → 一次都不探测/抽取，直接用 ② 同目录字幕', async () => {
+    let probeCalls = 0
+    let extractCalls = 0
+    const result = await findReferenceSource(VIDEO, OURS, {
+      skipEmbeddedTier: true,
+      probeEmbedded: async () => { probeCalls++; return [textTrack('eng')] },
+      extractEmbedded: async () => { extractCalls++; return SRT_20 },
+      readDir: async () => ['Show.S01E01.mkv', 'Show.S01E01.zh-Hans.srt', 'Show.S01E01.eng.srt'],
+      readSubtitleText: async (p) => (p.endsWith('eng.srt') ? SRT_20 : null),
+    })
+    expect(probeCalls).toBe(0)
+    expect(extractCalls).toBe(0)
+    expect(result).not.toBeNull()
+    expect(result!.tier).toBe('sibling')
+    // 必须留痕：否则事后无法区分"没有内嵌轨"、"抽取失败"与"策略压根没试"
+    expect(result!.detail).toContain('tier1 skipped by policy')
+  })
+
+  it('S-10：skipEmbeddedTier 且没有 ② → null（不许偷偷回落去抽内嵌）', async () => {
+    let probeCalls = 0
+    const result = await findReferenceSource(VIDEO, OURS, {
+      skipEmbeddedTier: true,
+      probeEmbedded: async () => { probeCalls++; return [textTrack('eng')] },
+      extractEmbedded: async () => SRT_20,
+      readDir: async () => [],
+      readSubtitleText: async () => null,
+    })
+    expect(probeCalls).toBe(0)
+    expect(result).toBeNull()
+  })
+
   it('probe 返回 null（探测不可用）→ 降级到 ②，不当"确认无内嵌轨"', async () => {
     const result = await findReferenceSource(VIDEO, OURS, {
       probeEmbedded: async () => null,
