@@ -402,6 +402,15 @@ export interface DaemonV2Deps {
    * 所以接线（本提交）与启用（S-9 定了参考层策略之后）必须分开。 */
   verifySweepEnabled?: () => boolean
 
+  /**
+   * S-11：校验时是否**跳过参考源 ① 层**（抽内嵌轨），只用 ② 同目录字幕。
+   * 默认 false（= 保持产品原有顺序）。本部署应设 true —— 见 referenceSource.ts 的
+   * `skipEmbeddedTier` 论证：云盘上抽一次约 30 分钟，比整轮巡检预算还长一个量级。
+   * 与 `verifySweepEnabled` 分开是有意的：前者决定"跑不跑"，后者决定"跑到哪一层"，
+   * 可以只开前者做小批量验证，也可以在 I/O 快的部署上两者都保持默认。
+   */
+  verifySkipEmbeddedTier?: () => boolean
+
   /** R-F10：SSE 推送通道的事件出口。**只发"对用户有必要"的 4 类**——发布点清单与逐条判据
    *  The dashboard wiring lives in cli/watchWiring.ts.
    *
@@ -3538,7 +3547,11 @@ export class ScoutDaemonV2 {
     void runVerifySweep({
       db: this.deps.db,
       repo,
-      verify: (c) => verifyAndRecord(repo, c.itemId, c.videoPath, c.subtitlePath, clock()),
+      verify: (c) =>
+        verifyAndRecord(repo, c.itemId, c.videoPath, c.subtitlePath, clock(), {
+          // S-11：按部署代价决定要不要抽内嵌轨（云盘上约 30 分钟/条）。
+          skipEmbeddedTier: this.deps.verifySkipEmbeddedTier?.() === true,
+        }),
       log: (m) => this.deps.log(m),
       now: clock,
       // S-7 的 v2 候选查询：注入它才读 `files`（旧查询读的三张表在生产恒 0 行）。

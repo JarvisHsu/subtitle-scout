@@ -12,7 +12,7 @@
 // 它本身已于第 7 步 B 组随 src/v2/daemon.ts 删除——详见那条用例自己的注释）。
 import { describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { buildDaemonV2Deps } from './watchWiring.js'
+import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV } from './watchWiring.js'
 // 翻译工作台 jobId 的唯一构造入口（GC 炸弹修复）：不在测试里复述目录名格式，理由同 subtitleJobId。
 import { translateJobId } from '../v2/ownIds.js'
 import { openDb } from '../v2/db.js'
@@ -390,5 +390,39 @@ describe('cmdWatch 源码级接线 · R-F10 SSE 通道（一条总线两个消�
     expect(src).toMatch(/events:\s*scoutEvents/)
     // daemon 侧：buildDaemonV2Deps 的 emit 参数
     expect(src).toMatch(/emit:\s*\(e\)\s*=>\s*scoutEvents\.publish\(e\)/)
+  })
+})
+
+// ── S-11（2026-10-26）：字幕时间轴校验的两个开关走 env、**默认关闭** ──────────────
+// 这两条连线决定的是"昂贵 I/O 会不会自己跑起来"：① 层抽内嵌轨在生产要约 30 分钟/条。
+// 默认关闭必须是硬性质：一个拼错的 env 值不能把它打开。
+describe('S-11 字幕时间轴校验开关（envFlag + 默认关闭）', () => {
+  it('envFlag：只认 1/true/on/yes，其余一律 false（含拼错与空串）', () => {
+    for (const raw of ['1', 'true', 'TRUE', 'on', 'On', 'yes', ' yes ']) {
+      expect(envFlag(raw), `should be true: ${JSON.stringify(raw)}`).toBe(true)
+    }
+    for (const raw of [undefined, '', ' ', '0', 'false', 'off', 'no', 'enable', 'y', '2']) {
+      expect(envFlag(raw), `should be false: ${JSON.stringify(raw)}`).toBe(false)
+    }
+  })
+
+  it('env 未设 → 两个开关都关（默认不开昂贵 I/O）', () => {
+    vi.stubEnv(VERIFY_SWEEP_ENABLED_ENV, undefined as unknown as string)
+    vi.stubEnv(VERIFY_SKIP_EMBEDDED_TIER_ENV, undefined as unknown as string)
+    const { args } = mkArgs()
+    const deps = buildDaemonV2Deps(args as any)
+    expect(deps.verifySweepEnabled?.()).toBe(false)
+    expect(deps.verifySkipEmbeddedTier?.()).toBe(false)
+    vi.unstubAllEnvs()
+  })
+
+  it('env 置 1 → 两个开关都开，且是"每次用时现读"（函数而非求值一次）', () => {
+    const { args } = mkArgs()
+    const deps = buildDaemonV2Deps(args as any)
+    vi.stubEnv(VERIFY_SWEEP_ENABLED_ENV, '1')
+    vi.stubEnv(VERIFY_SKIP_EMBEDDED_TIER_ENV, '1')
+    expect(deps.verifySweepEnabled?.()).toBe(true)
+    expect(deps.verifySkipEmbeddedTier?.()).toBe(true)
+    vi.unstubAllEnvs()
   })
 })

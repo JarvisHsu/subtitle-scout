@@ -141,5 +141,33 @@ export function buildDaemonV2Deps(args: WatchWiringArgs): DaemonV2Deps {
     // 事件的地方，而 daemonV2 内部的 `this.emit()` 已经是那道 try/catch 隔离（一处足矣，
     // 两处就没人说得清事件到底死在哪一层）。
     emit: args.emit,
+
+    // ── S-11：字幕时间轴校验的两个开关（都由环境变量决定，**默认都关闭**）──────────
+    // 为什么默认关：本仓 v1 的 ① 层预算按**局域网 CIFS 实测 8 秒**定的，而生产媒体在
+    // 夸克 FUSE 上实测 4.2 MB/s、平均文件 7.4 GB ⇒ 抽一次内嵌轨约 30 分钟。
+    // 详见 DaemonV2Deps.verifySweepEnabled 与 referenceSource.ts skipEmbeddedTier 的论证。
+    //
+    // 传函数而不是求值一次（同 translateEnabled / targetLanguage 的既有口径）：
+    // 部署后改 env 需要重启进程才生效，但**读的时机**仍应在每次用时，这样测试能替换它。
+    verifySweepEnabled: () => envFlag(process.env[VERIFY_SWEEP_ENABLED_ENV]),
+    verifySkipEmbeddedTier: () => envFlag(process.env[VERIFY_SKIP_EMBEDDED_TIER_ENV]),
   }
+}
+
+/** 字幕时间轴校验总开关的 env 名。默认关闭，需显式置 1/true/on/yes。 */
+export const VERIFY_SWEEP_ENABLED_ENV = 'VERIFY_SWEEP_ENABLED'
+
+/** 校验时跳过参考源①层（抽内嵌轨）的 env 名。云盘部署建议打开。 */
+export const VERIFY_SKIP_EMBEDDED_TIER_ENV = 'VERIFY_SKIP_EMBEDDED_TIER'
+
+/**
+ * 环境变量布尔开关的**唯一**解析口（供上面两个开关与测试共用）。
+ *
+ * 只认 `1/true/on/yes`（大小写与首尾空白不敏感），**其余一律 false**——包括 `0`、`off`、
+ * 空串、以及拼错的任何值。这条"失败即关闭"是有意的：两个开关都通向昂贵 I/O，
+ * 一个拼错的 env 值绝不能把它们打开。
+ */
+export function envFlag(raw: string | undefined): boolean {
+  if (raw === undefined) return false
+  return ['1', 'true', 'on', 'yes'].includes(raw.trim().toLowerCase())
 }
