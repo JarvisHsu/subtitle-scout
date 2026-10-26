@@ -123,6 +123,31 @@ export const VERIFY_SWEEP_ITEM_TIMEOUT_MS = 90_000
 /** meta 表的时间门键名。同 daemon 既有的 last_ingest_at / last_trace_prune_at 惯例。 */
 export const VERIFY_SWEEP_META_KEY = 'last_verify_sweep_at'
 
+/**
+ * `unverifiable` 结论的**重检冷却窗**（S-9，2026-10-26）。
+ *
+ * ## 为什么必须有这一个（否则功能会变成"假象制造机"）
+ *
+ * 候选查询原来是 `LEFT JOIN subtitle_verify … IS NULL` —— **只要有条目行就永久排除**。
+ * 而 `verifyAndRecord` 对 `unverifiable`（找不到参考源）**也会落一行**。
+ * ⇒ 在"参考源①层必然超时"的环境里（本部署：夸克 FUSE 4.2 MB/s，平均文件 7.4 GB，
+ *   抽一次约 30 分钟，而预算 60s/90s），第一轮巡检就会把一大批文件写成 `unverifiable`，
+ *   然后**它们永远不会再被检查**，界面上看起来是"检查过、没发现时间轴问题"。
+ *   这比"没检查"更坏：它生产的是一个假象。
+ *
+ * ## 为什么是"冷却"而不是"永不排除"或"立刻重试"
+ *
+ * - 永不排除 ⇒ 每小时对同一批"没有参考源"的文件重跑一遍昂贵检测（本部署每条可烧 90s）。
+ * - 立刻重试 ⇒ 同上，且在同一环境里结论不会变。
+ * - 冷却 7 天 ⇒ 环境可能变了（同目录多出一份字幕 / 参考源策略调整 / 用户装了新文件），
+ *   而成本摊到每周一次。与停牌复查闸 `PARK_RECHECK_MS`（7 天）同一量级，不是新发明的节奏。
+ *
+ * ⚠️ 只对 `unverifiable` 开口子。`aligned` / `shifted` **不在候选里复活**——
+ * `shifted` 是用户要看的结论（红芯片 + 校正），`aligned` 记录"已确认同步"；
+ * 两者在字幕文件本身变化时会由 `needsRecheck`（路径/哈希）那条通道覆盖。
+ */
+export const VERIFY_RECHECK_UNVERIFIABLE_MS = 7 * 24 * 3_600_000
+
 /** 一个候选：条目 id + 片源路径 + 待检字幕路径。 */
 export interface VerifyCandidate {
   itemId: string
@@ -243,17 +268,22 @@ export function selectVerifyCandidatesFromFiles(
   db: SweepDb,
   limit: number,
   resolveSidecar: (videoPath: string, sidecarLangs: string | null) => string | null,
+  now: number = Date.now(),
 ): VerifyCandidate[] {
   if (limit <= 0) return []
   const rows = db
     .prepare(
+      // `unverifiable` 不永久排除：冷却窗过了要能重检（见 VERIFY_RECHECK_UNVERIFIABLE_MS 的论证）。
+      // `aligned` / `shifted` 仍然排除——它们是有信息的结论。
       `SELECT CAST(f.id AS TEXT) AS item_id, f.path AS video_path, f.sidecar_langs AS sidecar_langs
          FROM files f
          LEFT JOIN subtitle_verify v ON v.item_id = CAST(f.id AS TEXT)
-        WHERE f.sub_status = 'covered' AND v.item_id IS NULL
+        WHERE f.sub_status = 'covered'
+          AND (v.item_id IS NULL
+               OR (v.verdict = 'unverifiable' AND v.checked_at < ?))
         ORDER BY f.id`,
     )
-    .all() as Array<{ item_id: string; video_path: string; sidecar_langs: string | null }>
+    .all(now - VERIFY_RECHECK_UNVERIFIABLE_MS) as Array<{ item_id: string; video_path: string; sidecar_langs: string | null }>
 
   const out: VerifyCandidate[] = []
   for (const r of rows) {
@@ -351,8 +381,9 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
   const result: VerifySweepResult = { checked: 0, skipped: 0, failed: 0, budgetSkipped: 0 }
 
   // v2 候选查询（注入 resolveSidecar 即启用）。不注入时保持旧行为，见 VerifySweepDeps 的说明。
+  const nowAt = deps.now()
   const candidates = deps.resolveSidecar
-    ? selectVerifyCandidatesFromFiles(deps.db, maxItems, deps.resolveSidecar)
+    ? selectVerifyCandidatesFromFiles(deps.db, maxItems, deps.resolveSidecar, nowAt)
     : selectVerifyCandidates(deps.db, maxItems)
   if (candidates.length === 0) return result
 

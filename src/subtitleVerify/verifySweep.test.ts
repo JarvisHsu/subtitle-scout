@@ -6,6 +6,7 @@ import {
   selectVerifyCandidates,
   selectVerifyCandidatesFromFiles,
   shouldRunVerifySweep,
+  VERIFY_RECHECK_UNVERIFIABLE_MS,
   runVerifySweep,
   VERIFY_SWEEP_MAX_ITEMS,
   VERIFY_SWEEP_BUDGET_MS,
@@ -225,6 +226,38 @@ describe('verifySweep', () => {
       db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, score, reference_tier, subtitle_path, subtitle_hash, checked_at, detail) VALUES (?,?,?,?,?,?,?,?)`)
         .run(String(id), 'aligned', 0.9, 'embedded', '/m/done.zh-Hans.srt', 'h', 1000, 'seeded')
       expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar)).toEqual([])
+    })
+
+    // ── S-9：`unverifiable` 不许被永久排除 ────────────────────────────────────
+    // 它只表示"当时找不到参考源"，不含任何同步信息；而候选查询原来 `LEFT JOIN … IS NULL`
+    // 会把有行的条目一律排除 ⇒ 第一轮把一批文件写成 unverifiable 后就永不再检，
+    // 界面显示"检查过、没问题"——比没检查更坏。
+    const seedVerify = (id: number, verdict: string, checkedAt: number): void => {
+      db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, score, reference_tier, subtitle_path, subtitle_hash, checked_at, detail) VALUES (?,?,?,?,?,?,?,?)`)
+        .run(String(id), verdict, 0.5, 'sibling', '/m/x.zh-Hans.srt', 'h', checkedAt, 'seeded')
+    }
+    const NOW = 1_000_000_000_000
+
+    it('S-9：unverifiable 过冷却窗 → 重新成为候选', () => {
+      const id = seedFile('/m/u1.mkv', 'covered', '["zh-Hans"]')
+      seedVerify(id, 'unverifiable', NOW - VERIFY_RECHECK_UNVERIFIABLE_MS - 1)
+      const got = selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW)
+      expect(got.map((c) => c.videoPath)).toEqual(['/m/u1.mkv'])
+    })
+
+    it('S-9：unverifiable 在冷却窗内 → 不选（避免每周多次烧 90s）', () => {
+      const id = seedFile('/m/u2.mkv', 'covered', '["zh-Hans"]')
+      seedVerify(id, 'unverifiable', NOW - 1000)
+      expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW)).toEqual([])
+    })
+
+    it('S-9：aligned / shifted 即使很旧也**不**复活（它们是有信息的结论）', () => {
+      const a = seedFile('/m/a.mkv', 'covered', '["zh-Hans"]')
+      const s = seedFile('/m/s.mkv', 'covered', '["zh-Hans"]')
+      const old = NOW - VERIFY_RECHECK_UNVERIFIABLE_MS * 10
+      seedVerify(a, 'aligned', old)
+      seedVerify(s, 'shifted', old)
+      expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW)).toEqual([])
     })
 
     it('批次上限与 limit<=0 同旧口径', () => {
