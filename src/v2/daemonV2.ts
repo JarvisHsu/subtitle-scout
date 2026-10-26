@@ -34,6 +34,12 @@ import { cleanupNumberedDuplicates, type InstallCleanupNote } from '../files/sta
 import { isDirWritable } from '../core/mediaContext.js'
 import { SettingsRepo } from './settingsRepo.js'
 import type { EmbeddedSubtitleTrack } from '../files/streamProbe.js'
+// S-8（2026-10-26）：「字幕时间轴校验」终于在 daemon 里有了调用者。
+// 此前 runVerifySweep 只有测试在调（生产 0 次），而它的候选查询读的 episodes/movies/subtitles
+// 三张表在生产各 0 行 ⇒ 整套校验从未跑过一次，`subtitle_verify` 恒 0 行，字幕不同步无人发现。
+import { runVerifySweep, shouldRunVerifySweep, VERIFY_SWEEP_META_KEY } from '../subtitleVerify/verifySweep.js'
+import { verifyAndRecord } from '../subtitleVerify/verifySubtitle.js'
+import { SubtitleVerifyRepo } from './subtitleVerifyRepo.js'
 import { mapWithConcurrency } from './probeConcurrency.js'
 // C21 回填 pass 用它把 works.id（'tmdb:<id>'）解回 TMDB id。复用 ownIds 这一份唯一解析入口，
 // 不在这里另写一遍 slice(5)——本仓已因"两份实现漂移"栽过（D7 的 findOverlappingRoot）。
@@ -382,6 +388,19 @@ export interface DaemonV2Deps {
    *
    *  被闸住时也**不推进时间闸**：否则用户配好密钥点火后，还要等最多 24h 才有第一轮巡检。 */
   workPermitted?: () => boolean
+
+  /**
+   * S-8：字幕时间轴校验巡检的开关。**默认关闭**（缺席 = 关）。
+   *
+   * 为什么默认关而不是默认开——这不是保守，是环境事实：
+   *  · 参考源 ① 层要 `ffmpeg` 顺序读完整个视频文件才能抽全内嵌字幕轨；v1 的预算参数
+   *    （VERIFY_SWEEP_ITEM_TIMEOUT_MS=90s、EMBEDDED_TOTAL_BUDGET_MS=60s）是基于**局域网 CIFS
+   *    实测 8 秒**定的；本部署媒体在夸克 FUSE 上实测 **4.2 MB/s**，平均文件 7.4 GB ⇒ 单条 ~30 分钟。
+   *  · 更危险的是 `verifyAndRecord` 对 `unverifiable` 也会落一行，而候选 SQL 排除"已有行"的条目
+   *    ⇒ 一旦在 ① 必然超时的环境里跑起来，大批文件会被判成 `unverifiable` 并**永久不再重检**。
+   *
+   * 所以接线（本提交）与启用（S-9 定了参考层策略之后）必须分开。 */
+  verifySweepEnabled?: () => boolean
 
   /** R-F10：SSE 推送通道的事件出口。**只发"对用户有必要"的 4 类**——发布点清单与逐条判据
    *  The dashboard wiring lives in cli/watchWiring.ts.
@@ -1221,6 +1240,15 @@ export class ScoutDaemonV2 {
       } catch (e) { this.deps.log(`warn: runs 历史清理失败（隔离）: ${String(e)}`) }
       // 时间门在**尝试之后**推进（不论成败）：失败也隔一天再试，避免坏库上每拍重试。
       this.lastTracePruneAt = now
+    }
+
+    // S-8：字幕时间轴校验（默认关闭；fire-and-forget，绝不阻塞维护拍）。
+    // 放在维护拍**最后**：它要 spawn ffmpeg，让前面每一步（preTick/dbMaintenance/清扫）
+    // 先拿到干净的 IO；且它自己不 await，后续的巡检闸判定与其它拍不受影响。
+    try {
+      this.maybeVerifySweep(now)
+    } catch (e) {
+      this.deps.log(`warn: 字幕时间轴校验调度失败（隔离）: ${String(e)}`)
     }
   }
 
@@ -3463,6 +3491,82 @@ export class ScoutDaemonV2 {
   private writeLastInspectAt(now: number): void {
     this.deps.db.prepare(`INSERT INTO meta (key, value) VALUES ('last_inspect_at', ?)
                           ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(String(now))
+  }
+
+  // ── S-8：字幕时间轴校验巡检（默认关闭，见 DaemonV2Deps.verifySweepEnabled 的论证）────────
+  private verifySweepInFlight = false
+  private lastVerifySweepAt = 0
+
+  private readLastVerifySweepAt(): number {
+    try {
+      const row = this.deps.db.prepare(`SELECT value FROM meta WHERE key = ?`)
+        .get(VERIFY_SWEEP_META_KEY) as { value: string } | undefined
+      const v = row ? Number(row.value) : 0
+      return Number.isFinite(v) ? v : 0
+    } catch { return 0 }
+  }
+
+  private writeLastVerifySweepAt(now: number): void {
+    try {
+      this.deps.db.prepare(`INSERT INTO meta (key, value) VALUES (?, ?)
+                            ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+        .run(VERIFY_SWEEP_META_KEY, String(now))
+    } catch (e) {
+      this.deps.log(`warn: 写 ${VERIFY_SWEEP_META_KEY} 失败（隔离）: ${String(e)}`)
+    }
+  }
+
+  /**
+   * 一拍维护里最多踢一次时间轴校验（1h 时间门，键与 dashboard 的 `lastVerifySweepAt` 一致）。
+   *
+   * **fire-and-forget**：`runVerifySweep` 会串行 spawn ffmpeg，绝不能让它阻塞维护拍
+   * （否则一次校验就能把 24h 巡检闸的判定拖到几十分钟之后）。失败只记一行日志。
+   */
+  private maybeVerifySweep(now: number): void {
+    const last = this.lastVerifySweepAt || this.readLastVerifySweepAt()
+    const due = shouldRunVerifySweep({
+      enabled: this.deps.verifySweepEnabled?.() ?? false,
+      inFlight: this.verifySweepInFlight,
+      lastAt: last,
+      now,
+    })
+    if (!due) return
+
+    this.verifySweepInFlight = true
+    const repo = new SubtitleVerifyRepo(this.deps.db)
+    const clock = () => this.deps.now?.() ?? Date.now()
+    void runVerifySweep({
+      db: this.deps.db,
+      repo,
+      verify: (c) => verifyAndRecord(repo, c.itemId, c.videoPath, c.subtitlePath, clock()),
+      log: (m) => this.deps.log(m),
+      now: clock,
+      // S-7 的 v2 候选查询：注入它才读 `files`（旧查询读的三张表在生产恒 0 行）。
+      // 侧边字幕路径库里没有，只能用现成的 findExternalSidecar 按 tag×ext 探测——
+      // 它返回的是**真实存在的**那一份，正是 verify 需要的路径。
+      resolveSidecar: (videoPath, sidecarLangs) => {
+        let tags: string[] = []
+        try {
+          const parsed = JSON.parse(sidecarLangs ?? '[]')
+          if (Array.isArray(parsed)) tags = parsed.filter((t): t is string => typeof t === 'string' && t.length > 0)
+        } catch { return null }
+        if (tags.length === 0) return null
+        try {
+          // 只探前 3 个 tag：每个 tag×ext 组合在云盘上都是一次 stat（一次网络往返）。
+          return findExternalSidecar(videoPath, tags.slice(0, 3), existsSync)?.path ?? null
+        } catch { return null }
+      },
+    })
+      .then((r) => {
+        this.lastVerifySweepAt = now
+        this.writeLastVerifySweepAt(now)
+        this.deps.log(
+          `字幕时间轴校验: 检查 ${r.checked} / 跳过 ${r.skipped} / 失败 ${r.failed}` +
+          `${r.budgetSkipped > 0 ? ` / 预算跳过 ${r.budgetSkipped}` : ''}`,
+        )
+      })
+      .catch((e) => this.deps.log(`warn: 字幕时间轴校验失败（隔离，不阻塞主循环）: ${String(e)}`))
+      .finally(() => { this.verifySweepInFlight = false })
   }
 
   /** 清理陈旧 sub_status：needs=0（judge 终态判决"不需要外挂字幕"）但 sub_status 还是

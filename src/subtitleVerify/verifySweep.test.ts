@@ -5,6 +5,7 @@ import { SubtitleVerifyRepo } from '../v2/subtitleVerifyRepo.js'
 import {
   selectVerifyCandidates,
   selectVerifyCandidatesFromFiles,
+  shouldRunVerifySweep,
   runVerifySweep,
   VERIFY_SWEEP_MAX_ITEMS,
   VERIFY_SWEEP_BUDGET_MS,
@@ -254,6 +255,34 @@ describe('verifySweep', () => {
       const r2 = await runVerifySweep(makeDeps({ verify, resolveSidecar }))
       expect(verify).toHaveBeenCalledTimes(1)
       expect(r2.checked).toBe(1)
+    })
+  })
+
+  // ── S-8：维护拍的调度判据（纯函数，daemon 与测试共用）────────────────────────
+  describe('shouldRunVerifySweep（S-8 调度判据）', () => {
+    const base = { enabled: true, inFlight: false, lastAt: 0, now: 1_000_000 }
+
+    it('默认关闭：enabled=false 一次都不跑', () => {
+      expect(shouldRunVerifySweep({ ...base, enabled: false })).toBe(false)
+    })
+
+    it('已在跑：不叠加（runVerifySweep 串行 spawn ffmpeg，叠加 = 抢 IO）', () => {
+      expect(shouldRunVerifySweep({ ...base, inFlight: true })).toBe(false)
+    })
+
+    it('冷启动（lastAt=0）立即跑一次，不用等满 1h', () => {
+      expect(shouldRunVerifySweep(base)).toBe(true)
+    })
+
+    it('未到时间门不跑；到点才跑', () => {
+      const lastAt = base.now - (VERIFY_SWEEP_EVERY_MS - 1000)
+      expect(shouldRunVerifySweep({ ...base, lastAt })).toBe(false)
+      expect(shouldRunVerifySweep({ ...base, lastAt: base.now - VERIFY_SWEEP_EVERY_MS })).toBe(true)
+    })
+
+    it('everyMs 可注入（不为测试等真实 1h）', () => {
+      expect(shouldRunVerifySweep({ ...base, lastAt: base.now - 500, everyMs: 1000 })).toBe(false)
+      expect(shouldRunVerifySweep({ ...base, lastAt: base.now - 500, everyMs: 100 })).toBe(true)
     })
   })
 

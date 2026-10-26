@@ -60,6 +60,16 @@ import { makeMaintenanceState, runDbMaintenance } from '../v2/dbMaintenance.js'
 //      （apiV2.ts 的 lastVerifySweepAt 字段已就位，无需改动即自动复活）；
 //   2. 把 TriagePage 挂回 AppShell。
 // 那一天在这里重新 import 是一行的事——而在此之前，这里不该有任何东西。
+//
+// 🔴 2026-10-26：**第 1 步已经完成了**（在 daemonV2 里做，不在 CLI 层，所以这里仍然不 import）。
+// 起因是用户报「找到的字幕和视频不同步」。查下来真因比"雪藏"深一层：
+// `runVerifySweep` 的候选查询 JOIN 的 episodes/movies/subtitles 三张表在生产各 0 行
+// （已随 files/works 迁移停写），所以**光把 pass 加进去也只会选出 0 条**。
+// 现在：S-7 新增 `selectVerifyCandidatesFromFiles`（读 `files`，288 个 covered 才是真候选池）,
+// S-8 在 daemonV2 维护拍里调用它，并写 `last_verify_sweep_at`。
+// ⚠️ 开关 `verifySweepEnabled` **默认关闭**：参考源①层在 4.2 MB/s 的云盘上每条约 30 分钟，
+// 且 `unverifiable` 会落行并被候选查询永久排除——启用策略由 S-9 决定。
+// 第 2 步（TriagePage 挂回 AppShell）仍未做。
 
 import { ScoutDaemonV2, clampInterval } from '../v2/daemonV2.js'
 import { buildDaemonV2Deps } from './watchWiring.js'

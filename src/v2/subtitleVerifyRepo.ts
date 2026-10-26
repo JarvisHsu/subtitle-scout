@@ -29,8 +29,23 @@ import type { ScoutDb } from './db.js'
  *   → 想写入，先得有行；想有行，得先写入。**环是封闭的，没有入口。**
  *
  * 本该打破这个环的是巡检 `runVerifySweep`（它 `LEFT JOIN subtitle_verify … IS NULL`
- * 专挑没结论的条目）——但它于 2026-08-07 随巡检注入一并雪藏，今天**被 cli/index.ts import
- * 却从未被调用**（apiV2.ts 的 `lastVerifySweepAt` 头注释里已独立记过同一事实）。
+ * 专挑没结论的条目）。
+ *
+ * ── 🔴 2026-10-26 更新：环**已经被打通了**，本节 ② 的描述自此失效 ──────────────
+ * 起因：用户报「找到的字幕和视频不同步」。查下来这一族从未在生产跑过，而且原因比
+ * "没接线"更深一层：`runVerifySweep` 的候选查询 JOIN 的 `episodes` / `movies` /
+ * `subtitles` 三张表**在生产各 0 行**（已随 files/works 迁移停写）。我把那句 SQL
+ * 原样在生产库上跑过：选出 **0 条**，而同期 `files` 里 `sub_status='covered'` 有 **288 行**。
+ * ⇒ 所以光加一根 wiring 是没用的，**候选查询本身也得迁到 `files`**。
+ *
+ * 现在：S-7 新增 `selectVerifyCandidatesFromFiles`（读 `files`），S-8 在 daemonV2 的维护拍里
+ * 调 `runVerifySweep`（`verifySweepEnabled` 显式开关，**默认关闭**——参考源①层在 4.2 MB/s
+ * 的云盘上每条约 30 分钟，且 `unverifiable` 会落行并被候选查询永久排除）。
+ * 开关打开后 `subtitle_verify` 才会有真行；在那之前"verify 恒 checked:false / shifted 恒 []"
+ * 的描述**仍然成立**，只是原因从"没有入口"变成"入口默认关着"。
+ *
+ * 原先的记述（供对照）：「但它于 2026-08-07 随巡检注入一并雪藏，今天**被 cli/index.ts import
+ * 却从未被调用**」——这一句在 2026-10-26 之前是真的。
  *
  * 所以今天对这 6 条端点 curl 的实际结果是：verify 恒 `checked:false`、shifted 恒 `[]`、
  * compare/correct/revert 恒 404。**它不是一个"没人点的运维工具"，是一个没有燃料的引擎。**

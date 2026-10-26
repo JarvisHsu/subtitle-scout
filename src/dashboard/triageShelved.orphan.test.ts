@@ -128,21 +128,35 @@ describe('TriagePage 的雪藏保留（2026-08-13 裁决的机器可查载体）
     ).toEqual([])
   })
 
-  it('③ verify 族判据：runVerifySweep 仍**没有**被接进 daemonV2（TimingBox 的保留前提）', () => {
-    // `subtitleVerifyRepo.ts` §4 判据 (b) 的机器载体——此前那条判据只是一句散文里的
-    // `rg` 命令，没有任何东西会在它失效时变红。
+  it('③ verify 族判据：runVerifySweep **已**接进 daemonV2 且默认关闭（2026-10-26 方向翻转）', () => {
+    // ── 这一条的方向在 2026-10-26 翻转了 ──
+    // 起因：用户报「找到的字幕和视频不同步」。查下来这一族**从未在生产跑过**：
+    //   `runVerifySweep` 零调用，且它的候选查询 JOIN 的 episodes/movies/subtitles
+    //   三张表在生产各 0 行（我把那句 SQL 原样在生产库上跑过，选出 0 条，而 files 里
+    //   sub_status='covered' 有 288 行）⇒ subtitle_verify 恒 0 行 ⇒ 时间轴错永远无人发现。
+    // S-7 新增 selectVerifyCandidatesFromFiles（读 files），S-8 在维护拍里调 runVerifySweep。
+    //
+    // 为什么要继续守而不是一删了之——这三件事都是**静默**的：
+    //  · 接线被误删 → subtitle_verify 又恒 0 行，UI 显示"没有不同步"，与"从未检查"同形；
+    //  · 默认开关被改成 true → 在 4.2 MB/s 的云盘上参考源①层每条要 ~30 分钟，
+    //    而 unverifiable 会落行并被候选查询永久排除（见 DaemonV2Deps.verifySweepEnabled 的论证）；
+    //  · 不注入 resolveSidecar → 悄悄退回旧候选查询 → 生产恒 0 条，但日志里一切正常。
     const daemon = codeOf(join(SRC_ROOT, 'v2', 'daemonV2.ts'))
-    const wired = /\brunVerifySweep\s*\(/.test(daemon)
 
-    expect(wired,
-      'daemonV2 接上了 runVerifySweep —— verify 族的封闭环有入口了。\n' +
-      'subtitle_verify 表从此会有真行，/api/v2/subtitle/shifted 不再恒 []，\n' +
-      'TimingBox 从"空转的 UI"变成"有数据却没人看得到的 UI"。\n' +
-      '必须重读并更新：\n' +
-      '  · src/v2/subtitleVerifyRepo.ts 头注释（§2「封闭空转的环」与 §4 判据 (b) 已失效）\n' +
-      '  · web/src/triage/TriagePage.tsx 头注释（恢复条件已满足一半，该回答"挂回哪一页"）\n' +
-      '  · src/cli/index.ts 顶部「刻意不 import」那段（恢复接线的第 1 步已完成）',
-    ).toBe(false)
+    expect(
+      /\brunVerifySweep\s*\(/.test(daemon),
+      'daemonV2 又失去了 runVerifySweep 调用 —— verify 族回归死代码，subtitle_verify 恒 0 行。',
+    ).toBe(true)
+
+    expect(
+      /verifySweepEnabled\?\.\(\)\s*\?\?\s*false/.test(daemon),
+      'verifySweepEnabled 不再默认 false —— 云盘上参考源①层每条约 30 分钟，且 unverifiable 会被永久排除。',
+    ).toBe(true)
+
+    expect(
+      /resolveSidecar\s*:/.test(daemon),
+      'daemon 没有注入 resolveSidecar → 仍走旧候选查询（episodes/movies/subtitles 已停写）→ 生产恒 0 条。',
+    ).toBe(true)
   })
 
   it('④ parked 族墓碑锁：parked_paths 零写入者，且前端零读取面（2026-08-13 整族退役）', () => {

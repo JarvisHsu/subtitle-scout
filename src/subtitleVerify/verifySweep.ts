@@ -270,6 +270,27 @@ export function selectVerifyCandidatesFromFiles(
   return out
 }
 
+/**
+ * 纯判据：这一拍要不要踢一次时间轴校验巡检。
+ *
+ * 抽成纯函数而不是留在 daemon 的私有方法里，是因为 `runMaintenance` 是 private、
+ * 现有测试从不直接驱动它 —— 判据留在里面就**不可测**，而它恰好是三条红线所在：
+ *  · 开关关闭时**必须**一次都不跑（默认关，见 DaemonV2Deps.verifySweepEnabled 的论证）；
+ *  · 已在跑时**必须**不叠加（runVerifySweep 会串行 spawn ffmpeg，叠加等于抢 IO）；
+ *  · 冷启动（lastAt=0）**必须**立即跑一次，否则要等满 1h 才见到第一次结果。
+ */
+export function shouldRunVerifySweep(opts: {
+  enabled: boolean
+  inFlight: boolean
+  lastAt: number
+  now: number
+  everyMs?: number
+}): boolean {
+  if (!opts.enabled || opts.inFlight) return false
+  const every = opts.everyMs ?? VERIFY_SWEEP_EVERY_MS
+  return opts.lastAt === 0 || opts.now - opts.lastAt >= every
+}
+
 export interface VerifySweepDeps {
   db: SweepDb
   repo: SubtitleVerifyRepo
