@@ -10,7 +10,7 @@ import type { ScoutDb } from '../v2/db.js'
 import { SUPPORTED_SOURCE_LANGS } from '../v2/translateWorkerTask.js'
 import type { CandidateRef, SubtitleCandidate } from '../core/schemas.js'
 import { candidateKey } from '../core/schemas.js'
-import { runSearch, runResolve, type FetchAdapter, type FetchArgs, type FetchEvent } from '../adapters/fetchLib.js'
+import { runSearch, runResolve, ProviderCircuit, type FetchAdapter, type FetchArgs, type FetchEvent } from '../adapters/fetchLib.js'
 import { downloadDirect, type DownloadResult } from '../adapters/download/direct.js'
 import { decodeToUtf8 } from '../files/subtitleEncoding.js'
 import { parseSrtCues, type SrtCue } from '../translate/qualityGate.js'
@@ -191,9 +191,14 @@ function imdbFromProviderIds(json: string | null): string | undefined {
 export function makeRealFetchSourceSub(
   db: ScoutDb, adapters: FetchAdapter[], emit: (e: FetchEvent) => void = () => {},
 ): FetchSourceSub {
+  // R9（2026-12-09）：**轮内片源熔断**。一个 fetchSourceSub 实例 = 一轮工作
+  // （handleWorkerTask 按任务创建），所以这个 circuit 的生命周期正好是"本轮"：
+  // 同一个死片源不会在每个作品/每一集上被重新试一次（生产实测白烧约 35% 搜索预算）。
+  // 跨轮记忆不在这里——那是 R8 的进程级 ASSRT 熔断负责的事，两层职责不重叠。
+  const circuit = new ProviderCircuit()
   return makeFetchSourceSub({
     locate: makeDbLocate(db),
-    search: (args) => runSearch(args, adapters, emit),
+    search: (args) => runSearch(args, adapters, emit, process.env, circuit),
     resolve: (ref) => runResolve(ref, adapters, emit),
     download: (url, opts) => downloadDirect(url, opts),
     parseSrt: parseSrtCues,

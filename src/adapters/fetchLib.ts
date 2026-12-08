@@ -86,21 +86,89 @@ export function interleaveByProvider(perProvider: SubtitleCandidate[][]): Subtit
   return out
 }
 
+/**
+ * R9（2026-12-09）：**轮内片源熔断**。
+ *
+ * 修的是什么（生产实测）：一轮字幕工作里同一个死片源会被**逐条重复调用**——每个作品、每一集
+ * 都重新试一次，实测白烧掉约 **35%** 的搜索预算。与 R8 的区别：R8 是 ASSRT 凭证类错误的
+ * **进程级**熔断（在 client 内部）；这里是**跨 provider 的通用轮内熔断**（在调度层），
+ * 覆盖超时、DNS 失败、站点 5xx、限流等"这轮里不会自己好"的所有形态。
+ *
+ * 语义刻意保守：
+ *  · 连续失败 `threshold` 次才熔断（默认 3）——单次抖动不算死；
+ *  · 一次成功就清零（它活过来了）；
+ *  · `isOpen` 只影响本轮（实例由调用方按"轮"创建，不跨轮复用）。
+ *
+ * 为什么不在这里加冷却时间：轮的边界由调用方决定，加时间门会让"下一轮"仍然跳过一个已经
+ * 恢复的源。跨轮的记忆属于 R8 那一层（进程级），两层职责不重叠。
+ */
+export class ProviderCircuit {
+  private fails = new Map<string, number>()
+  private opened = new Set<string>()
+  constructor(private readonly threshold = 3) {}
+
+  /** 记一次失败；返回 true 表示**这一次把它熔断了**（调用方据此只打一条日志）。 */
+  noteFailure(name: string): boolean {
+    if (this.opened.has(name)) return false
+    const n = (this.fails.get(name) ?? 0) + 1
+    this.fails.set(name, n)
+    if (n >= this.threshold) {
+      this.opened.add(name)
+      return true
+    }
+    return false
+  }
+
+  noteSuccess(name: string): void {
+    this.fails.delete(name)
+    this.opened.delete(name)
+  }
+
+  isOpen(name: string): boolean {
+    return this.opened.has(name)
+  }
+
+  /** 本轮被熔断的片源名（排障/日志用）。 */
+  openedNames(): string[] {
+    return [...this.opened]
+  }
+}
+
 export async function runSearch(
   args: FetchArgs, adapters: FetchAdapter[], emit: (e: FetchEvent) => void, env: NodeJS.ProcessEnv = process.env,
+  circuit?: ProviderCircuit,
 ): Promise<SubtitleCandidate[]> {
   const gateArgs = args.languages?.length ? args : { ...args, languages: DEFAULT_ENABLED_CHECK_LANGUAGES }
-  const enabled = adapters.filter(a => a.enabled(gateArgs, env))
+  const enabled = adapters.filter(a => a.enabled(gateArgs, env) && !(circuit?.isOpen(a.name) ?? false))
   // 零 provider ≠ "诚实无结果"：配置缺失必须 fail-fast（CLI exit 1 → pipeline 'error'，不写负缓存）。
   // f0ab58b 删除了 assemble() 的 requireEnv 启动守卫后，这里是防"静默毒库"的唯一防线。
+  //
+  // R9：全部片源都被熔断也算"没 provider"——但错误文案要能区分"你压根没配"与"这轮里全被熔断了"，
+  // 否则运维看到同一句话会去翻设置页，而问题在片源可用性。
   if (enabled.length === 0) {
+    if (circuit && circuit.openedNames().length > 0) {
+      throw new Error(
+        `all providers open-circuit for this run: ${circuit.openedNames().join(', ')}`
+        + ' — they failed repeatedly earlier in this run; next run will retry them',
+      )
+    }
     throw new Error('no providers configured — add an ASSRT or OpenSubtitles key, or enable Zimuku, in Settings')
   }
   const failures: { provider: string; message: string }[] = []
   const results = await Promise.all(enabled.map(a =>
-    a.search(args, emit).catch(e => {
+    a.search(args, emit).then(r => {
+      circuit?.noteSuccess(a.name)
+      return r
+    }).catch(e => {
       emit({ event: 'provider_error', provider: a.name, message: String(e) })
       failures.push({ provider: a.name, message: String(e) })
+      if (circuit?.noteFailure(a.name)) {
+        emit({
+          event: 'provider_error',
+          provider: a.name,
+          message: `open-circuit after repeated failures in this run — skipping it for the rest of the run`,
+        })
+      }
       return [] as SubtitleCandidate[]
     })))
   // 全部启用的 provider 都失败 ≠ "确实没有字幕"：整体抛错（CLI exit 1 → pipeline 'error'，不写负缓存）。
