@@ -2049,7 +2049,14 @@ function fakeSubtitleDisk(subtitles: string[]) {
   const calls: string[] = []
   return {
     calls,
-    fileExists: (p: string) => { calls.push(p); return present.has(p) },
+    // R10（2026-12-09）：**视频文件恒存在**。
+    //
+    // 这个 fixture 建模的是"字幕的增删"，真实磁盘上视频当然一直在。原来的
+    // `present.has(p)` 对视频路径恒返回 false，于是在 observeSubtitle 的降级路径里
+    // 被读成"视频都读不到了"——正是 R10 的守卫第一版把 6 条 C27/C19 不变量挡住的原因
+    // （测试桩的事实与生产的事实不一致，挡住的却是测试要守的那条行为）。
+    // 判据用扩展名：这个仓里字幕只有这几种后缀，其余视频路径一律视为在盘上。
+    fileExists: (p: string) => { calls.push(p); return present.has(p) || !/\.(srt|ass|ssa|vtt)$/i.test(p) },
     /** 往磁盘上放/删一个字幕（模拟用户手动操作、或 worker 装盘）。 */
     put: (p: string) => { present.add(p) },
     remove: (p: string) => { present.delete(p) },
@@ -7532,6 +7539,52 @@ describe('启动阶段可查（提案 10.1）', () => {
     expect(daemon.requestInspect()).toBe('accepted_starting')
     d.startupStep = null          // mainLoop 开头那一行做的事
     expect(daemon.requestInspect()).toBe('queued')
+    db.close()
+  })
+})
+
+/** R10（2026-12-09）：**不可读 ≠ 没有字幕**。
+ *
+ * 生产实测：空挂载事件之后 `covered` 从 307 掉到 205（约 100 行被污染），而那些字幕其实一直
+ * 在磁盘上。机制是降级路径把"这一瞬 stat 不到"与"目录里确实没有"记成了同一件事——
+ * 目录 readdir 抛错时 `findExternalSidecar` 对这两种相反事实都返回 null。
+ *
+ * 两条相反的判据都要钉住：不可读就别动状态；读得到且确实没有才回退 NULL。
+ * 后者正是 C27/C19「用户手删字幕 → 重回工作台」的基础，绝不能因为这条守卫而失效。
+ */
+describe('observeSubtitle · R10 不可读≠没有字幕', () => {
+  const mk = (db: ReturnType<typeof openDb>, fileExists: (p: string) => boolean) => new ScoutDaemonV2(mkDeps(db, {
+    roots: ['/media'],
+    // readdir 一律抛错 → 走降级路径（正是挂载抖动时的形态）
+    readdir: () => { throw new Error('FUSE EIO') },
+    statFile: () => ({ mtimeMs: 1000, size: 200 * 1024 * 1024 }),
+    fileExists,
+  }))
+
+  it('🔴 视频本身也读不到 → 不许把 covered 回退成 NULL，也不推 sub_recheck_at', async () => {
+    const db = openDb(':memory:')
+    seedFiles(db, ['/media/Show/E01.mkv'])
+    db.prepare("UPDATE files SET sub_status='covered', sub_recheck_at=0 WHERE path='/media/Show/E01.mkv'").run()
+    const daemon = mk(db, () => false)
+    await (daemon as unknown as { detectSubtitles: (a: string[], n: number, s?: string[]) => Promise<void> })
+      .detectSubtitles(['/media/Show/E01.mkv'], Date.now())
+    const row = db.prepare("SELECT sub_status, sub_recheck_at FROM files WHERE path='/media/Show/E01.mkv'").get() as
+      { sub_status: string | null; sub_recheck_at: number }
+    expect(row.sub_status, '不可读不是"没有字幕"：covered 必须原样保留').toBe('covered')
+    expect(row.sub_recheck_at, '也不许推 sub_recheck_at——下一轮它还得被重试').toBe(0)
+    db.close()
+  })
+
+  it('视频读得到但没有字幕 → 照常回退 NULL（C27/C19 的既有语义不变）', async () => {
+    const db = openDb(':memory:')
+    seedFiles(db, ['/media/Show/E01.mkv'])
+    db.prepare("UPDATE files SET sub_status='covered', sub_recheck_at=0 WHERE path='/media/Show/E01.mkv'").run()
+    const daemon = mk(db, (p) => p === '/media/Show/E01.mkv')
+    await (daemon as unknown as { detectSubtitles: (a: string[], n: number, s?: string[]) => Promise<void> })
+      .detectSubtitles(['/media/Show/E01.mkv'], Date.now())
+    const row = db.prepare("SELECT sub_status FROM files WHERE path='/media/Show/E01.mkv'").get() as
+      { sub_status: string | null }
+    expect(row.sub_status).toBeNull()
     db.close()
   })
 })

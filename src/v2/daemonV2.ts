@@ -2959,6 +2959,32 @@ export class ScoutDaemonV2 {
         this.deps.log(`scan: 字幕存在性观察失败（隔离，下轮重试）: ${videoPath}: ${String(e)}`)
         return
       }
+      // ── R10（2026-12-09）：「不可读」≠「没有字幕」 ─────────────────────────────
+      //
+      // 修的是什么（生产实测）：空挂载事件之后 `covered` 从 **307 掉到 205**（约 100 行被污染），
+      // 而那些字幕其实一直在磁盘上。
+      //
+      // 机制：目录列不出来时，`findExternalSidecar` 对下面**两种完全相反的事实**给出同一个
+      // 答案（null）——(a) 目录里确实没有字幕；(b) 这一瞬整个目录 stat 不到（FUSE 抖动/挂载
+      // 短暂空）。直接按 found=false 走下面的 NULL 回退，就把 (b) 记成了 (a)：
+      // 一次抖动变成"这 100 个文件的字幕不见了"，下一轮还要为它们重新找一遍字幕（烧钱）。
+      // D23 的挂载保护只保护**整根被跳过**的情形，覆盖不到"根扫成功了、个别目录读不出来"。
+      //
+      // 判据：连**视频文件本身**都读不到 ⇒ 这一轮没观察到任何事实 ⇒ 既不写 covered 也不写
+      // NULL，也不推 sub_recheck_at（下一轮仍在 B 档名单里，天然重试）——与上面 stat 抛错
+      // 那条处置完全同源。
+      //
+      // ⚠️ 注意这条要求的注入面语义：`fileExists` 必须对**任意路径**（含视频）给真值。
+      // 生产默认 `existsSync` 满足；测试桩 `fakeSubtitleDisk` 原先只认字幕文件，
+      // 会被这里误读成"视频没了"——已同步修正（视频恒在）。
+      if (!found) {
+        let videoReadable = false
+        try { videoReadable = fileExists(videoPath) } catch { videoReadable = false }
+        if (!videoReadable) {
+          this.deps.log(`scan: 字幕观察跳过（视频本身读不到，不可读≠没有字幕）: ${videoPath}`)
+          return
+        }
+      }
     }
 
     if (found) {
