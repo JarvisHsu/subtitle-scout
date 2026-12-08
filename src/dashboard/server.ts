@@ -291,6 +291,18 @@ export interface HealthDTO {
    *  这正是"什么都没发生"最常见的成因，也是本字段存在的全部理由。 */
   setupSatisfied: boolean
   roots: HealthRootDTO[]
+  /**
+   * R6（2026-12-08）：**媒体到底能不能读**——把 `roots[].ok` 聚合成一个可被健康检查消费的判据。
+   *
+   * 为什么单独立这个字段（INC-5 的教训，坏了 9 天没人发现）：
+   * 告警信号其实一直在 `roots[].ok` 里，但**容器 healthcheck 只探 `/api/v2/auth/status`**
+   * （200/401 就算活着）。于是"挂载空了、扫描 0 个文件、字幕全线停摆"在监控上与"一切正常"
+   * 完全同形，容器一直显示 healthy。这个字段就是给 `/api/v2/ready` 用的判据。
+   *
+   * 三态，与 `roots[].ok` 同口径：`null` = 不知道（没有根 / 判决陈旧 / 从没扫过），
+   * **不许把 null 折成 true**——那正好复活本字段要防的那句假话。
+   */
+  mediaReadable: boolean | null
   /** daemon **启动阶段**的当前步骤标识；已进主循环 / 未接线时为 null（提案 10.1/10.3）。
    *
    *  它是 `requestInspect` 那个 `'accepted_starting'` 的**只读版本**：回执要求用户先点一次
@@ -384,6 +396,32 @@ export function buildRootHealth(
         : r.last_error === null
     return { path: toHostPath(r.path), ok, lastError: r.last_error, lastCheckedAt }
   })
+}
+
+/**
+ * R6（2026-12-08）：把 `roots[]` 的三态聚合成一个判据。
+ *
+ * 规则（每条都能在生产上找到对应场景）：
+ *  · 没有任何根            → `null`（用户还没配库，不是故障）
+ *  · 至少一个根**已知坏**  → `false`（INC-5：`/hostroot/mnt/quark/影视` 报了
+ *                            "扫出 0 个媒体文件，疑似挂载异常" → 这里必须是 false）
+ *  · 有根未知、其余都已知好 → `null`（有一半事实没到，不许说"可读"——
+ *                            与 health 三态纪律一致：null 绝不许被 `?? true` 兜底）
+ *  · 全部已知好            → `true`
+ */
+export function aggregateMediaReadable(roots: ReadonlyArray<HealthRootDTO>): boolean | null {
+  if (roots.length === 0) return null
+  if (roots.some((r) => r.ok === false)) return false
+  if (roots.some((r) => r.ok === null)) return null
+  return true
+}
+
+/** 直接从 `media_roots` 行算（health 端点用；省掉调用方先建一次 roots 数组）。 */
+export function computeMediaReadable(
+  rows: ReadonlyArray<{ path: string; last_error: string | null; last_checked_at: number | null }>,
+  now: number,
+): boolean | null {
+  return aggregateMediaReadable(buildRootHealth(rows, now))
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -642,6 +680,32 @@ export function startDashboard(opts: DashboardOpts): Promise<Server> {
             }
             return origWriteHead(status, headers)
           })
+        }
+
+        // R6（2026-12-08）：**就绪探针**，专给容器 healthcheck 用（免鉴权，任何态放行）。
+        //
+        // 为什么需要它（INC-5 的真实教训）：容器原来的 healthcheck 探 `/api/v2/auth/status`，
+        // 那个端点只要进程活着就回 200。于是夸克 cookie 过期 → 挂载变空 → 扫描 0 个文件 →
+        // 字幕搜索全线停摆 **9 天**，而容器全程显示 `healthy`，日志里也只有"扫到 0 个文件"。
+        // 判据其实一直在 `media_roots.last_error` 里，只是没有消费方。
+        //
+        // 语义（与 health 的三态纪律一致）：
+        //   mediaReadable === false → 503（有根**已知**读不了）
+        //   mediaReadable === null  → 200（不知道：没配根 / 判决陈旧 / 从没扫过）
+        //   mediaReadable === true  → 200
+        // 刻意**不**把 null 判成失败：冷启动或从未扫描过就永远起不来，那是另一种假故障。
+        if (rawPath === '/api/v2/ready' && req.method === 'GET') {
+          const rows = db
+            .prepare('SELECT path, last_error, last_checked_at FROM media_roots ORDER BY path')
+            .all() as Array<{ path: string; last_error: string | null; last_checked_at: number | null }>
+          const now = Date.now()
+          const mediaReadable = computeMediaReadable(rows, now)
+          const failingRoots = buildRootHealth(rows, now)
+            .filter((r) => r.ok === false)
+            .map((r) => ({ path: r.path, lastError: r.lastError }))
+          res.writeHead(mediaReadable === false ? 503 : 200, JSON_CT)
+          res.end(JSON.stringify({ ready: mediaReadable !== false, mediaReadable, failingRoots }))
+          return
         }
 
         // 探测端点：任何态放行（前端 app-shell 靠它决定去 /setup、/login 还是正常渲染）。
@@ -1218,6 +1282,9 @@ export function startDashboard(opts: DashboardOpts): Promise<Server> {
           engineEnabled: engineEnabled((k) => settingsRepo.get(k)),
           setupSatisfied: setupSatisfied(healthCfg),
           roots: buildRootHealth(rootRows, Date.now()),
+          // R6：把上面那一段的判决聚合成一个健康检查能消费的布尔三态。
+          // 与 `roots` 同一次 now（不各自取时钟），避免两条判据在同一份快照里互相矛盾。
+          mediaReadable: computeMediaReadable(rootRows, Date.now()),
           // 「有几个目录我认不出来」（病 A 第 7 例的读出面）。谓词与 identifyScheduler 的
           // 取件谓词**刻意不同**（要含 404 终态那批永不重试的）——见 buildUnidentifiedHealth。
           unidentified: buildUnidentifiedHealth(db),
