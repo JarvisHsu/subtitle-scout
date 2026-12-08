@@ -7312,7 +7312,7 @@ describe('ScoutDaemonV2.requestInspect · 手动点火', () => {
     db.close()
   })
 
-  it('🔴 变更探测的基线必须按深度分别建：深档首次运行不许把整张表的键当成"变化"', () => {
+  it('🔴 变更探测的基线必须按深度分别建：深档首次运行不许把整张表的键当成"变化"', async () => {
     // 第 47 轮验收的生产读数：浅档（深度 0）先建了基线，深档（深度 2）**第一次**运行时表里
     // 一个 `d2:` 键都没有 ⇒ 127 个键全被判"变化"，打出 **126 处变化** 的假告警并白踢一次扫描。
     // 判据必须是"**本深度**有没有基线"，不是"整张表有没有基线"。
@@ -7337,10 +7337,11 @@ describe('ScoutDaemonV2.requestInspect · 手动点火', () => {
     }))
 
     // ① 浅档先建基线（真实启动顺序就是这样：浅档每拍都跑，深档要等 30 分钟才第一次跑）
-    expect((daemon as any).probeRootsChanged(0)).toEqual([])
+    // R5：探测改异步后，白盒调用一并 await（断言与判据不变，只是等它 settle）。
+    expect(await (daemon as any).probeRootsChangedAsync(0)).toEqual([])
 
     // ② 深档第一次运行——只建基线，必须**报零处变化**
-    const deepFirst = (daemon as any).probeRootsChanged(2) as string[]
+    const deepFirst = (await (daemon as any).probeRootsChangedAsync(2)) as string[]
     expect(deepFirst, '深档首次运行只建基线，不许报变化（第 47 轮的 126 处假告警就是这里）').toEqual([])
 
     // ③ 给深档基线加一集：d2 会**走进**这个新条目（这正是"深度 2"的含义），所以它也得能列出来。
@@ -7352,11 +7353,11 @@ describe('ScoutDaemonV2.requestInspect · 手动点火', () => {
       '/media/Show': ['E01.mkv', 'E02.mkv'],
       '/media/Show/E02.mkv': [],
     }
-    const changed = ((daemon as any).probeRootsChanged(2) as string[]).map((p) => p.replace(/\\/g, '/'))
+    const changed = ((await (daemon as any).probeRootsChangedAsync(2)) as string[]).map((p) => p.replace(/\\/g, '/'))
     expect([...changed].sort()).toEqual(['/media/Show', '/media/Show/E02.mkv'])
 
     // ④ 同一状态再探一次 ⇒ 基线已消化，必须静默（否则就是每拍刷一条假告警的死循环）
-    expect((daemon as any).probeRootsChanged(2)).toEqual([])
+    expect(await (daemon as any).probeRootsChangedAsync(2)).toEqual([])
 
     db.close()
   })

@@ -28,6 +28,8 @@ import { findExternalSidecar, listSidecarLanguages, listTargetSidecarNames } fro
 // 共用**同一份**换算，不另写第二份——两份必然漂移（C30 的原案就是两处标签集各漏一半）。
 import { coverageValuesFor } from './retarget.js'
 import { existsSync, readdirSync } from 'node:fs'
+// R5：库变更探测改异步（同步版实测 368s 卡死主循环，见 probeRootsChangedAsync）
+import { readdir as readdirAsync } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 // #1：编号重复字幕的清理**复用装盘路径同一个函数**，不新写第二份判据（C30 那类漂移是本仓旧病）。
 import { cleanupNumberedDuplicates, type InstallCleanupNote } from '../files/stagingSandbox.js'
@@ -286,6 +288,11 @@ export interface DaemonV2Deps {
    *  「同目录多个视频只 readdir 一次」——忘了做 per-scan 目录缓存的话，一个 24 集的季目录
    *  就是 24 次 readdir，在 115 FUSE 上比原来的逐个 stat 还慢。 */
   readdir?: (dir: string) => string[]
+
+  /** R5（2026-12-08）：库变更探测的**异步**列目录注入点。
+   *  生产不注入 → 用 `node:fs/promises.readdir`；测试通常仍用上面的同步 `readdir`
+   *  （注入同步版时探测并发降为 1，保证调用顺序可断言）。 */
+  readdirAsync?: (dir: string) => Promise<string[]>
 
   /** #1 修复（2026-09-18）：清理网盘后端制造的编号重复字幕（`<base>(n)<ext>`）。
    *
@@ -980,11 +987,16 @@ export class ScoutDaemonV2 {
           // 两档（第 48 轮）：**每拍浅探测**（只看根一级 ≈2 次 readdir，亚秒级 ⇒ 新加整部片
           // 5 分钟内就动）；**每 30 分钟深探测**（≤3 层，127 个目录 ⇒ 覆盖"给老剧加一集"，
           // 实测冷缓存 102 秒，绝不能每拍做）。
+          //
+          // 🔴 R5（2026-12-08 第 4 战役第 5 轮）：这两档原来都是**同步** readdirSync 递归。
+          //   生产实测：夸克 FUSE 上一次 readdir 抖动到数秒，深探测 107 个目录跑出
+          //   `库变更探测基线用时 368s`，整整 6 分钟主循环被占死 —— dashboard curl 返回 000、
+          //   日志一行不打，界面上看起来像服务挂了。改异步 + 并发后不再阻塞事件循环。
           const deep = Date.now() - this.rootProbeDeepAt > 30 * 60 * 1000
-          const changed = this.probeRootsChanged(0)
+          const changed = await this.probeRootsChangedAsync(0)
           if (deep) {
             this.rootProbeDeepAt = Date.now()
-            changed.push(...this.probeRootsChanged(2))
+            changed.push(...(await this.probeRootsChangedAsync(2)))
           }
           if (changed.length > 0) {
             const sample = [...new Set(changed)].slice(0, 3).join('、')
@@ -1160,28 +1172,66 @@ export class ScoutDaemonV2 {
    *  预算取 20s：超了就说明这一拍太重，该降深度或降频（先量再调，不猜）。
    *
    *  返回**变化了的路径**（供日志说清"哪里变了"）。首次运行只建基线、不算变化。 */
-  private probeRootsChanged(maxDepth: number): string[] {
+  /**
+   * 库变更探测（R5，2026-12-08 起为**异步**）。
+   *
+   * 语义与改造前的同步版逐条等价：同样的两档深度、同样的点前缀剪枝、同样的
+   * "读不出来就跳过这一支而不中断整趟"、同样的按深度分基线、同样的 10s 预算告警。
+   * 唯一的区别是 readdir 不再阻塞事件循环 —— 生产实测同步版在夸克 FUSE 上跑出
+   * `库变更探测基线用时 368s`，期间 dashboard 完全不响应。
+   *
+   * 并发度：生产 8；**测试注入 `deps.readdir` 时降为 1**（顺序确定，注入的调用记录
+   * 才有可比性，几十条既有断言不必改写）。
+   */
+  private async probeRootsChangedAsync(maxDepth: number): Promise<string[]> {
     const startedAt = Date.now()
     const sig = new Map<string, string>()
-    const listNames = (d: string): string[] => {
-      const names = this.deps.readdir ? this.deps.readdir(d) : readdirSync(d)
+    const injected = this.deps.readdir
+    const injectedAsync = this.deps.readdirAsync
+    const listNames = async (d: string): Promise<string[]> => {
+      const names = injected
+        ? injected(d)
+        : await (injectedAsync ? injectedAsync(d) : readdirAsync(d))
       return [...names].sort()
     }
-    const walk = (dir: string, depth: number): void => {
-      let names: string[]
-      try {
-        names = listNames(dir)
-      } catch {
-        return // 读不出来（权限/抖动）→ 这一支跳过，不让一个坏目录中断探测
+    const concurrency = injected ? 1 : 8
+    // BFS：把"目录 + 剩余深度"放进队列，最多 concurrency 个 readdir 同时在飞。
+    const queue: Array<{ dir: string; depth: number }> = this.writableRoots()
+      .map((root) => ({ dir: root, depth: maxDepth }))
+    let inFlight = 0
+    let settled = false
+    await new Promise<void>((resolve) => {
+      const pump = (): void => {
+        if (settled) return
+        if (queue.length === 0 && inFlight === 0) {
+          settled = true
+          resolve()
+          return
+        }
+        while (inFlight < concurrency && queue.length > 0) {
+          const item = queue.shift() as { dir: string; depth: number }
+          inFlight++
+          listNames(item.dir)
+            .then((names) => {
+              sig.set(`d${maxDepth}:${item.dir}`, names.join('|'))
+              if (item.depth <= 0) return
+              for (const name of names) {
+                if (name.startsWith('.')) continue // 点前缀：沙盒/工具目录，不进
+                queue.push({ dir: join(item.dir, name), depth: item.depth - 1 })
+              }
+            })
+            .catch(() => {
+              // 读不出来（权限/抖动）→ 这一支跳过，不让一个坏目录中断探测。
+              // 与同步版一致：**不写 sig**，于是它会在下一趟被判成"新出现"。
+            })
+            .finally(() => {
+              inFlight--
+              pump()
+            })
+        }
       }
-      sig.set(`d${maxDepth}:${dir}`, names.join('|'))
-      if (depth <= 0) return
-      for (const name of names) {
-        if (name.startsWith('.')) continue // 点前缀：沙盒/工具目录，不进
-        walk(join(dir, name), depth - 1)
-      }
-    }
-    for (const root of this.writableRoots()) walk(root, maxDepth)
+      pump()
+    })
 
     // 合并而不是替换：两种深度共用一张表，替换会让另一种深度的键全部消失 ⇒ 下一次探测全判"变化"。
     const prev = this.rootProbeSig
