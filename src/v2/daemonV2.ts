@@ -2610,7 +2610,8 @@ export class ScoutDaemonV2 {
     // 字幕存在性观察（R24）**必须在删除清理跑完之后**：对一个已经从磁盘消失的文件跑 84 次
     // stat 是纯浪费，在 FUSE 挂载上尤其贵（ENOENT 也要过一趟网络）。顺序在这里是硬要求，
     // 不是风格问题——B 档是从库里挑行，删除没跑完的话幽灵行就在挑选范围里。
-    this.detectSubtitles(toDetect, now, skippedRoots)
+    // R7：改 async —— 内部会把要观察的目录先用异步并发读进来（原来那 305 秒就卡在同步 readdir 上）。
+    await this.detectSubtitles(toDetect, now, skippedRoots)
 
     await this.probeNewOrChanged(toProbe)
 
@@ -2670,7 +2671,62 @@ export class ScoutDaemonV2 {
    *  过滤必须在**这里**做而不是在调用方：A 档名单可以在调用方过滤（那是逐根攒的），
    *  但 B 档的挑选谓词是全库查询、不分根——`SELECT path FROM files WHERE sub_recheck_at <= now`
    *  里没有任何"这个根本轮可不可信"的信息，只能靠这个显式传进来的名单排除。 */
-  private detectSubtitles(aPaths: string[], now: number, skippedRoots: string[] = []): void {
+  /**
+   * R7（2026-12-09）：**异步预热**字幕观察的目录缓存。
+   *
+   * 修的是什么（生产实测，第 4 战役第 6 轮验收时逮到）：
+   *   `detectSubtitles` 里的 `cachedReaddir` 是**懒加载**的——第一次遇到某目录才调 `readdirSync`。
+   *   847 个文件分布在 131 个目录上，于是这一趟观察对夸克 FUSE 发了 131 次**同步** readdir，
+   *   每次约 2.3 秒 ⇒ 扫描收尾卡 **305 秒**（日志：`扫描结束` 16:06:04 → `字幕存在性观察`
+   *   16:11:09 之间一片空白，dashboard 全程 000）。与 R-3（遍历）、R-5（探测）同源：
+   *   同步 FUSE I/O 把 Node 的事件循环占死。
+   *
+   * 做法：先把"这轮会被观察到的目录"汇总去重，用 fs/promises **并发 8** 读一遍写进缓存，
+   * 之后那两段同步循环就全部命中缓存、一次同步 I/O 都不发。观察的**判据与产物完全不变**
+   * （observeSubtitle 仍是那个同步函数、仍写同样的列）——只是把 I/O 挪到了循环之前。
+   *
+   * 失败（FUSE 抖动抛错）同样入缓存、存 `null`：与改造前 `cachedReaddir` 的口径一致，
+   * 否则挂载真掉线时同一趟扫描要在同一个坏目录上反复撞。
+   */
+  private async prewarmSidecarDirCache(dirs: string[]): Promise<Map<string, string[] | null>> {
+    const cache = new Map<string, string[] | null>()
+    if (dirs.length === 0) return cache
+    const syncRead = this.deps.readdir
+    const asyncRead = this.deps.readdirAsync ?? readdirAsync
+    // 注入同步 readdir 时并发降为 1：测试桩的顺序才是确定的（与 R5 的探测同一口径）。
+    const concurrency = syncRead ? 1 : 8
+    const queue = [...new Set(dirs)]
+    let inFlight = 0
+    let settled = false
+    await new Promise<void>((resolve) => {
+      const pump = (): void => {
+        if (settled) return
+        if (queue.length === 0 && inFlight === 0) {
+          settled = true
+          resolve()
+          return
+        }
+        while (inFlight < concurrency && queue.length > 0) {
+          const d = queue.shift() as string
+          inFlight++
+          // ⚠️ 必须包成 async 函数：注入的同步 readdir 可能**同步抛错**（FUSE 抖动的测试桩就是），
+          //    而 `Promise.resolve(syncRead(d))` 抓不到同步抛出的异常——它会直接穿出 pump()，
+          //    把整趟扫描带走。包成 async 之后同步抛错也会变成 rejected promise，落到下面的 catch。
+          const p: Promise<string[]> = (async () => (syncRead ? syncRead(d) : await asyncRead(d)))()
+          p.then((names) => cache.set(d, names))
+            .catch(() => cache.set(d, null))
+            .finally(() => {
+              inFlight--
+              pump()
+            })
+        }
+      }
+      pump()
+    })
+    return cache
+  }
+
+  private async detectSubtitles(aPaths: string[], now: number, skippedRoots: string[] = []): Promise<void> {
     const fileExists = this.deps.fileExists ?? existsSync
     const db = this.deps.db
     // R-F15：**per-scan 的目录缓存**。sidecar_langs 的观察靠 readdir 一次拿到整个目录的文件名
@@ -2694,6 +2750,29 @@ export class ScoutDaemonV2 {
     const skipPrefixes = skippedRoots.map((r) => (r.endsWith('/') ? r : `${r}/`))
     const inSkippedRoot = (p: string): boolean => skipPrefixes.some((pre) => p.startsWith(pre))
 
+    // ── R7（2026-12-09）：**先把要观察的目录并发异步读进来**，再跑下面两段同步循环 ──
+    //
+    // 顺序说明：B 档名单（`due`）从库里挑，所以必须先查出来才知道要预热哪些目录。
+    // 提前查的副作用只有一条：A 档观察时会推 `sub_recheck_at`，而名单已经取好——但 B 循环里
+    // 有 `detected.has(row.path)` 双保险（既有注释已论证），同一条路径绝不会被观察两次。
+    let due: Array<{ path: string }> = []
+    try {
+      due = db.prepare('SELECT path FROM files WHERE sub_recheck_at <= ?').all(now) as Array<{ path: string }>
+    } catch { due = [] }   // 无该列的旧库：观察退化成只做 A 档，不阻断扫描
+    const dirsToWarm = new Set<string>()
+    for (const p of aPaths) dirsToWarm.add(dirname(p))
+    for (const row of due) if (!inSkippedRoot(row.path)) dirsToWarm.add(dirname(row.path))
+    const warmStartedAt = Date.now()
+    const prewarmedDirs = await this.prewarmSidecarDirCache([...dirsToWarm])
+    const warmMs = Date.now() - warmStartedAt
+    for (const [d, names] of prewarmedDirs) dirCache.set(d, names)
+    if (prewarmedDirs.size > 0) {
+      // 留一条可验收的读数：改造前这段是"131 次同步 readdir ⇒ 305 秒静默"，
+      // 改造后应当看到这个数字变小、且 dashboard 全程可响应。
+      this.deps.log(`scan: 字幕观察目录预热 ${prewarmedDirs.size} 个目录，用时 ${Math.round(warmMs / 100) / 10}s`
+        + `（并发 ${this.deps.readdir ? 1 : 8}）`)
+    }
+
     // A 档：本轮新增/指纹变化。用 Set 去重——同一路径不该在名单里出现两次（今天不会，但
     // 多根重叠配置下曾经出过同一文件被两个根各扫一次的形态）。
     const detected = new Set<string>()
@@ -2712,11 +2791,7 @@ export class ScoutDaemonV2 {
     // 谓词也不带 `IS NULL OR`（D18 / C42）：NULL 行由 v32 迁移打散过、新插入行由下面的
     // markRechecked 写死，故库里不该有 NULL。补 `IS NULL OR` 反而会在首轮把全库一起命中，
     // 正是 D12 要避免的那场雪崩。
-    let due: Array<{ path: string }> = []
-    try {
-      due = db.prepare('SELECT path FROM files WHERE sub_recheck_at <= ?').all(now) as Array<{ path: string }>
-    } catch { return }   // 无该列的旧库：观察退化成只做 A 档，不阻断扫描
-
+    // （`due` 已在函数前段查好——R7 需要它来决定预热哪些目录，见那里的论证。）
     let checked = detected.size
     let skipped = 0
     for (const row of due) {
