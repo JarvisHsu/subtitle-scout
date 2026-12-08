@@ -7543,6 +7543,43 @@ describe('启动阶段可查（提案 10.1）', () => {
   })
 })
 
+/** R11（2026-12-09）：扫描发现新文件后**立即**踢巡检，不再等 6 小时闸。
+ *
+ * 目标第 (5) 条的落点：此前新入库的文件必须等下一次巡检才进字幕工作流，生产闸 360min。
+ * 两条判据：① 真有新行才踢；② 距上次巡检不足 30 分钟不踢（防"巡检→改库→扫描→再巡检"自激）。
+ */
+describe('scanOnce · R11 新文件立即触发巡检', () => {
+  it('有新文件且距上次巡检很久 → 自动请求巡检并留痕', async () => {
+    const db = openDb(':memory:')
+    const logs: string[] = []
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      ...fakeFs({ '/media': ['/media/Show/NEW.mkv'] }),
+      fileExists: () => true,
+      log: (m: string) => logs.push(m),
+    }))
+    // last_inspect_at 缺席 = 0 → sinceMs 极大，必然过闸
+    await scan(daemon)
+    expect(logs.some((l) => l.includes('立即请求巡检')), '新文件必须立刻踢巡检').toBe(true)
+    db.close()
+  })
+
+  it('距上次巡检不足 30 分钟 → 不踢（防自激）', async () => {
+    const db = openDb(':memory:')
+    const logs: string[] = []
+    db.prepare(`INSERT INTO meta (key, value) VALUES ('last_inspect_at', ?)`).run(String(Date.now()))
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      ...fakeFs({ '/media': ['/media/Show/NEW.mkv'] }),
+      fileExists: () => true,
+      log: (m: string) => logs.push(m),
+    }))
+    await scan(daemon)
+    expect(logs.some((l) => l.includes('立即请求巡检')), '刚巡检过就不该再踢').toBe(false)
+    db.close()
+  })
+})
+
 /** R10（2026-12-09）：**不可读 ≠ 没有字幕**。
  *
  * 生产实测：空挂载事件之后 `covered` 从 307 掉到 205（约 100 行被污染），而那些字幕其实一直

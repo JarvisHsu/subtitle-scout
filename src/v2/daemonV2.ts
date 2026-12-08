@@ -119,7 +119,10 @@ const TRACE_PRUNE_EVERY_MS = 24 * 60 * 60 * 1000
  *  目录是 115 网盘的 rclone FUSE 挂载（stat 代价放大约 46 倍）。几万文件全量复核就是把"本该
  *  秒级的机械扫描"变成跑一整天，期间删除清理与识别/字幕工作台全被堵在后面。 */
 const SUB_RECHECK_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000
-
+/** R11：扫描发现新文件后自动踢巡检的最小间隔。
+ *  30 分钟的依据：比它更短会自激（巡检本身改库 → 库变更探测踢扫描 → 扫描又踢巡检），
+ *  比它更长则退回"新片要等很久"的老问题。它只影响**自动**触发；手动入口不受此限。 */
+const AUTO_INSPECT_MIN_GAP_MS = 30 * 60_000
 /** D17 回填 pass 的每批上限（spec §4 第 3 步前置迁移 2 明写 200）。
  *
  *  这是**硬上限而不是调优参数**：生产有个守备目录是 115 网盘的 rclone FUSE 挂载，单文件
@@ -2598,6 +2601,30 @@ export class ScoutDaemonV2 {
     )
     if (upserted > 0) {
       this.deps.log(`scan: scanned=${scanned} upserted=${upserted} skipped=${skipped}`)
+      // ── R11（2026-12-09）：新文件**立即开始**，不再等 6 小时巡检闸 ────────────────
+      //
+      // 修的是目标第 (5) 条：扫描发现新入库的文件之后，字幕工作流要等下一次巡检才动。
+      // 生产闸是 6 小时（日志里的 `闸 360min`），新下的片子最长干等 6 小时才开始找字幕；
+      // 手动入口（POST /api/v2/library/inspect、/api/v2/subtitle/fetch）都要人去点。
+      //
+      // 判据与节流（两条都必要）：
+      //  · 只在**真有新行**（upserted > 0）时触发——纯重解析/指纹刷新不该踢巡检；
+      //  · 距上次巡检已过 AUTO_INSPECT_MIN_GAP_MS（30 分钟）才触发。没有这道节流会自激：
+      //    一轮巡检本身会改库 → 库变更探测踢扫描 → 扫描又踢巡检 → 永不停歇。
+      //  · 已在巡检中时 requestInspect() 自己返回 already_running，这里只留痕、不重试。
+      try {
+        const last = this.readLastInspectAt()
+        const sinceMs = Date.now() - (typeof last === 'number' ? last : 0)
+        if (sinceMs >= AUTO_INSPECT_MIN_GAP_MS) {
+          const outcome = this.requestInspect()
+          this.deps.log(
+            `scan: 新文件 ${upserted} 行 → 立即请求巡检（距上次 ${Math.round(sinceMs / 60_000)}min，${outcome}）`,
+          )
+        }
+      } catch (e) {
+        // 自动触发是增益，绝不许它把扫描带走（与主循环各处隔离口径一致）。
+        this.deps.log(`warn: 新文件自动触发巡检失败（隔离，不影响本轮扫描）: ${String(e)}`)
+      }
     }
     // C48：独立成一条日志且**独立判空**（不并进上面那条的条件）——重解析的典型场景恰恰是
     // "磁盘一个文件都没变（upserted=0）、但解析规则升级了"，挂在 `upserted > 0` 下面
