@@ -10,7 +10,7 @@
 //   阶段 2.5：judge（B-1 补齐）——识别绑定后判 needs_subtitle
 //   阶段 3：字幕工作流（下游）——字幕工作台有活就一直跑，跑空才结束
 //   阶段 4：停，歇着，等明天
-import { walkVideoFiles } from '../daemon/selfScan.js'
+import { walkVideoFilesAsync } from '../daemon/selfScan.js'
 import { statSync } from 'node:fs'
 import { toMediaFileRow, isScannable, PARSER_VERSION } from './scanner.js'
 import type { ScoutDb } from './db.js'
@@ -243,8 +243,18 @@ export interface DaemonV2Deps {
   now?: () => number
   /** 测试注入：遍历一个守备目录。默认 walkVideoFiles。
    *  抽成注入点是删除逻辑的刚性需求——R8 的两种"不许删"场景（目录不可访问 / 目录看起来是空的）
-   *  在真实文件系统上无法稳定复现，而这两条正是"一次删光全库"的唯一防线。 */
+   *  在真实文件系统上无法稳定复现，而这两条正是"一次删光全库"的唯一防线。
+   *
+   *  ⚠️ **这是同步注入点，只给测试用**。生产不注入它，走下面的 `listVideoFilesAsync`
+   *  （默认 `walkVideoFilesAsync`）：夸克 FUSE 上一次 readdirSync 要 20~500ms，同步遍历
+   *  1092 个文件会把事件循环占死十几分钟，期间 dashboard 完全不响应。见 selfScan.ts 里
+   *  walkVideoFilesAsync 的事故记录（2026-12-08）。 */
   listVideoFiles?: (root: string) => string[]
+
+  /** R3（2026-12-08）：遍历一个守备目录的**异步**实现。生产默认 `walkVideoFilesAsync`。
+   *  两者同时存在是有意的：测试注入同步版可以继续写同步桩（几十条用例不必改），
+   *  生产不注入 → 自动走异步、不阻塞事件循环。 */
+  listVideoFilesAsync?: (root: string) => Promise<string[]>
 
   /** 测试注入：stat 一个文件。默认 statSync；返回 null 视为不可 stat。 */
   statFile?: (p: string) => { mtimeMs: number; size: number } | null
@@ -2070,7 +2080,9 @@ export class ScoutDaemonV2 {
     | { ok: true; attempts: number; files: string[]; entries: Array<{ path: string; st: { mtimeMs: number; size: number } }> }
     | { ok: false; attempts: number; error?: unknown }
   > {
-    const walk = this.deps.listVideoFiles ?? walkVideoFiles
+    // R3：同步注入点优先（测试），否则走异步走盘（生产），绝不阻塞事件循环。
+    const walkSync = this.deps.listVideoFiles
+    const walkAsync = this.deps.listVideoFilesAsync ?? walkVideoFilesAsync
     const sleepFn = this.deps.sleep ?? sleep
     const backoffs = R8_RETRY_BACKOFFS_MS
 
@@ -2088,7 +2100,7 @@ export class ScoutDaemonV2 {
 
       let files: string[]
       try {
-        files = walk(root)
+        files = walkSync ? walkSync(root) : await walkAsync(root)
       } catch (e) {
         lastError = e
         hadError = true

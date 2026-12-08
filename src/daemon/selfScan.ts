@@ -1,4 +1,5 @@
 import { readdirSync, type Dirent } from 'node:fs'
+import { readdir as readdirAsync } from 'node:fs/promises'
 import { join, extname } from 'node:path'
 import { isJunkDirName } from '../core/mediaContext.js'
 
@@ -73,6 +74,72 @@ function walk(dir: string, out: string[]): void {
       out.push(full)
     }
   }
+}
+
+/** 并发读目录数上限。取 8 的理由：
+ *  · 云盘（夸克 FUSE/WebDAV）上每次 readdir 都是一次网络往返，串行会把「1092 个文件」放大成
+ *    十几分钟——这正是 R3 要修的现象；并行能显著压缩墙钟。
+ *  · 但也不能无限：远端通常按连接数限流，开太多会互相拖慢甚至触发 429。
+ *    8 是本仓其它并发点（提字幕的 down_concurrency=3、缩略图 concurrency=16）之间的折中。 */
+export const WALK_CONCURRENCY = 8
+
+/**
+ * **异步版**走盘（R3，2026-12-08）。与 `walkVideoFiles` 逐字等价的遍历语义
+ * （同样的垃圾目录剪枝、同样的扩展名过滤、同样的"不可读子树跳过而不中断整轮"），
+ * 唯一的区别是它把 `readdirSync` 换成了 `readdir`，**不再阻塞事件循环**。
+ *
+ * ## 为什么必须要有它（实测事故）
+ *
+ * 生产媒体挂在夸克 FUSE 上，`readdirSync` 一次约 20~500ms。同步递归走 1092 个文件时，
+ * Node 单线程被彻底占住：**dashboard 不响应 HTTP（curl 返回 000）、日志一行不打**，
+ * 一次扫描实测 >10 分钟。2026-12-08 修好挂载后的首轮扫描就是这样，用户界面上看起来
+ * "服务挂了"，其实只是被同步 I/O 卡住。
+ *
+ * 遍历期间 stdout 的 `self-scan: skip unreadable path` 与同步版保持同一措辞——
+ * 下游排障脚本按这行文本找不可读子树，换措辞等于让它们静默失效。
+ */
+export async function walkVideoFilesAsync(root: string, concurrency = WALK_CONCURRENCY): Promise<string[]> {
+  const out: string[] = []
+  const dirs: string[] = [root]
+  let inFlight = 0
+  let settled = false
+
+  return new Promise<string[]>((resolve) => {
+    const pump = (): void => {
+      if (settled) return
+      if (dirs.length === 0 && inFlight === 0) {
+        settled = true
+        resolve(out)
+        return
+      }
+      while (inFlight < concurrency && dirs.length > 0) {
+        const dir = dirs.shift() as string
+        inFlight++
+        readdirAsync(dir, { withFileTypes: true })
+          .then((entries) => {
+            for (const entry of entries) {
+              if (isJunkDirName(entry.name)) continue
+              const full = join(dir, entry.name)
+              if (entry.isDirectory()) {
+                dirs.push(full)
+              } else if (entry.isFile() && isVideoFile(full)) {
+                out.push(full)
+              }
+            }
+          })
+          .catch((e: unknown) => {
+            console.error(
+              `self-scan: skip unreadable path ${dir}: ${e instanceof Error ? e.message : String(e)}`,
+            )
+          })
+          .finally(() => {
+            inFlight--
+            pump()
+          })
+      }
+    }
+    pump()
+  })
 }
 
 /**
