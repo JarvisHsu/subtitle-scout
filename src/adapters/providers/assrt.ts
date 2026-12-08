@@ -54,12 +54,20 @@ export class MinIntervalLimiter {
   }
 }
 
+/** R8（2026-12-09）：ASSRT 的"token 无效"业务码。
+ *  生产实测（2026-10 排查）：一轮里 **52/52 次片源失败全是它**——token 过期之后每找一个作品都
+ *  照样发一次付费 API 调用，拿回同一个 20001。这不是瞬时故障，重试与重复调用毫无意义。 */
+export const ASSRT_TOKEN_INVALID = 20001
+
 export interface AssrtClientOpts {
   token: string
   fetchImpl?: typeof fetch
   limiter?: MinIntervalLimiter
   cacheDir: string
   networkRetryDelayMs?: number
+  /** R8：命中 20001 后熔断多久（毫秒）。默认 30 分钟——足够让用户去换 token，
+   *  又不会因为一次误判把片源永久摘掉（冷却到期后会自动再试一次）。 */
+  tokenInvalidCooldownMs?: number
   onApiCall?: (r: { endpoint: string; params: Record<string, unknown>; status: number | null; durationMs: number; error?: string; droppedEntries?: number }) => void
 }
 
@@ -113,6 +121,8 @@ function assertNotAllSubsDropped(endpoint: string, payload: unknown, dropped: nu
 export class AssrtClient {
   private fetchImpl: typeof fetch
   private limiter: MinIntervalLimiter
+  /** R8：熔断截止时刻（毫秒时间戳）。0 = 未熔断。命中 20001 后置位。 */
+  private tokenInvalidUntil = 0
   constructor(private opts: AssrtClientOpts) {
     this.fetchImpl = opts.fetchImpl ?? fetch
     this.limiter = opts.limiter ?? new MinIntervalLimiter(DEFAULT_MIN_INTERVAL_MS)
@@ -153,6 +163,20 @@ export class AssrtClient {
         return schema.parse(payload)
       }
     }
+    // ── R8（2026-12-09）：token 失效熔断 ──────────────────────────────────────────
+    //
+    // 修的是什么（生产实测）：token 过期后 ASSRT 一直回 `20001 invalid token`，而调用方每找
+    // 一个作品都照样发一次请求 —— 一轮里 **52/52 次片源失败全是它**，付的是付费配额、得的是
+    // 同一个确定答案。这不是瞬时故障：重试、换查询词、换作品都不会变好。
+    //
+    // 语义：一旦见过 20001 就冷却 `tokenInvalidCooldownMs`（默认 30 分钟）。冷却期内**不发
+    // 网络请求、不读缓存**，直接抛同样形状的错误 —— 上层（per-adapter catch → provider_error）
+    // 的处理路径完全不变，只是不再白烧配额。冷却到期后自然会再试一次，用户换了 token 就恢复，
+    // 不需要重启进程。
+    if (this.tokenInvalidUntil > Date.now()) {
+      this.opts.onApiCall?.({ endpoint, params, status: ASSRT_TOKEN_INVALID, durationMs: 0, error: 'token-invalid: 熔断中（未发网络请求）' })
+      throw new AssrtApiError(ASSRT_TOKEN_INVALID, endpoint)
+    }
     const qs = new URLSearchParams({ token: this.opts.token, ...params })
     // 网络层失败（fetch 拒绝、非 JSON）重试一次；API status 非 0 不重试
     let lastNetworkError: unknown
@@ -169,7 +193,17 @@ export class AssrtClient {
           ? filterMalformedSubs(json)
           : { data: json as unknown, dropped: 0 }
         this.opts.onApiCall?.({ endpoint, params, status, durationMs: Date.now() - t0, ...(dropped > 0 ? { droppedEntries: dropped } : {}) })
-        if (status !== 0) throw new AssrtApiError(status ?? -1, endpoint)
+        if (status !== 0) {
+          // R8：20001 = token 无效 → 打开熔断闸（下面那次 throw 照旧，调用方语义不变）。
+          // 这里**刻意不再发一条 onApiCall**：上面那次已经如实记了 `status: 20001`，
+          // 一次真实调用只该产生一个 api_call 事件（重复发会让"调用次数"这个指标失真）。
+          // 熔断生效的证据是后续**没有** api_call —— 那正是我们要的读数。
+          if (status === ASSRT_TOKEN_INVALID) {
+            const cooldown = this.opts.tokenInvalidCooldownMs ?? 30 * 60_000
+            this.tokenInvalidUntil = Date.now() + cooldown
+          }
+          throw new AssrtApiError(status ?? -1, endpoint)
+        }
         // CRITICAL fix：全丢弃必须在写缓存之前抛错——既不把这次故障当成功返回给调用方，
         // 也不把一个"内容整体不可用"的响应写进磁盘缓存喂给下一次 cache-hit。
         assertNotAllSubsDropped(endpoint, payload, dropped)
