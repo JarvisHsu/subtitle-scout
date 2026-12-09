@@ -4279,6 +4279,33 @@ describe('ScoutDaemonV2 · D17 embedded_langs 存量回填 pass（C38 + C43）',
     db.close()
   })
 
+  it('🔴 G-14：回填预算为 0 ⇒ 一行都不探、不写，行保持 NULL 等下次启动', async () => {
+    // 一次回填最多 200 行、单行探针可达 120s、并发 2 ⇒ 最坏 3.3 小时连续重 I/O，
+    // 而且每次容器启动都重来一遍。生产实测（2026-12-10 03:05/03:09）容器正是在启动回填
+    // 期间反复 ready=000、mount namespace 被搞坏。有预算才有界。
+    const db = openDb(':memory:')
+    const P1 = '/media/Show/a.mkv'
+    const P2 = '/media/Show/b.mkv'
+    seedLegacyFile(db, P1)
+    seedLegacyFile(db, P2)
+    const probeCalls: string[] = []
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: [],
+      probe: async (p: string) => { probeCalls.push(p); return [{ lang: 'eng', codec: 'subrip', isImageBased: false }] },
+      probeDuration: async () => 1200,
+      backfillBudgetMs: 0,   // 一开跑就超预算
+      listVideoFiles: () => [],
+    }))
+    await backfill(daemon)
+
+    // 一行都不该被探到
+    expect(probeCalls).toEqual([])
+    // 且**不写库**：写了就等于把它们从 `embedded_langs IS NULL` 的重试范围里删掉
+    expect(stateOf(db, P1).embedded_langs).toBeNull()
+    expect(stateOf(db, P2).embedded_langs).toBeNull()
+    db.close()
+  })
+
   it('🔴 回填与 1b-3 的 probeNewOrChanged 不重复探同一批文件（boot 先跑，扫描后跑）', async () => {
     // 两个 pass 靠"这一行当前有没有 embedded_langs"天然分区：
     //  · 新增文件 boot 时还没有 files 行 → 回填的谓词看不见它 → 只被扫描探

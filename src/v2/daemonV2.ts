@@ -142,6 +142,10 @@ const AUTO_INSPECT_MIN_GAP_MS = 5 * 60_000
  *  期间删除清理、识别、字幕三条主路全被堵在后面——而回填只是让存量行**重新被 judge 看一眼**，
  *  晚一天完成没有任何实质损失。剩余行留 NULL，下次启动继续，靠谓词自然收敛、不丢活。 */
 const BACKFILL_BATCH_SIZE = 200
+/** G-14：boot 回填的单次墙钟预算（见 DaemonV2Deps.backfillBudgetMs 的论证）。
+ *  取 5 分钟：够处理掉绝大多数正常探针（实测云盘单条 12-16s，5 分钟≈20-25 条），
+ *  又不会让一次启动变成数小时的重 I/O。剩余行留在 `embedded_langs IS NULL` 里下次继续。 */
+const BACKFILL_BUDGET_MS = 5 * 60_000
 
 /** C46：R8 两道闸门的**当场重试**退避阶梯（毫秒），长度即重试次数。
  *
@@ -301,6 +305,14 @@ export interface DaemonV2Deps {
    *  底层读操作报错返回后，子进程自己退出（rclone 已加该参数）。
    *  测试用小值注入即可，不必等两分钟。 */
   probeDeadlineMs?: number
+
+  /** G-14（2026-12-10）：boot 回填 embedded_langs 的**墙钟预算**（毫秒，默认 5 分钟）。
+   *
+   *  为什么必须有：一次回填最多 200 行，单行探针可达 probeDeadlineMs(120s)、并发 2
+   *  ⇒ 最坏 200/2×120s ≈ **3.3 小时连续重 I/O**，而且**每次容器启动都重来**（探不到的行
+   *  永远是 NULL）。生产实测（2026-12-10 03:05/03:09）容器正是在启动回填期间反复 ready=000、
+   *  mount namespace 被搞坏。有预算才有界：超预算的行不探不写、保持 NULL，下次启动继续。 */
+  backfillBudgetMs?: number
   /** R24：字幕存在性探针。测试用注入点——测试要能数 stat 调用次数才能守住"未到点的文件
    *  一次 stat 都不许发"这条性能红线（115 FUSE 上全量复核是几万文件 × 60 次 stat）。 */
   fileExists?: (path: string) => boolean
@@ -3313,9 +3325,24 @@ export class ScoutDaemonV2 {
 
     this.deps.log(`回填: embedded_langs 存量回填开始（本批 ${rows.length} 行 / 上限 ${BACKFILL_BATCH_SIZE}，D17）`)
     let ok = 0, failed = 0
+    // G-14（2026-12-10）：**墙钟预算**。原来这一批 200 行没有任何时间上限，而云盘上
+    // 单次探针的可达上限是 probeDeadlineMs(120s)、并发 2 ⇒ 最坏 200/2×120s ≈ **3.3 小时的
+    // 连续重 I/O**，而且**每次容器启动都会重来一遍**（探不到的行始终是 NULL）。
+    // 生产实测（03:05/03:09）容器正是在启动回填期间反复 ready=000、把命名空间搞坏。
+    // 预算用完后本批剩余行**不探、不写**（保持 NULL），留到下次启动继续——这是有界退化，
+    // 不是丢工作：`embedded_langs IS NULL` 本就是重试范围。
+    const budgetMs = this.deps.backfillBudgetMs ?? BACKFILL_BUDGET_MS
+    const startedAt = Date.now()
+    let budgetSkipped = 0
 
     const paths = rows.map((r) => r.path)
     const results = await mapWithConcurrency(paths, this.deps.probeConcurrency ?? 2, async (p) => {
+      // 预算只在**开新条目之前**查（软预算，同 verifySweep 的口径）：已在跑的探针不打断。
+      // 用 `>=` 而不是 `>`：预算 0 时应当"一条都不探"（`> 0` 在首条 elapsed=0 时会放行）。
+      if (this.deps.backfillBudgetMs === 0 || Date.now() - startedAt >= budgetMs) {
+        budgetSkipped++
+        return { path: p, wrote: false, skipped: true }
+      }
       // 同一文件的两个探针串行（沿用 probeNewOrChanged / ingest 的既有口径）：并发只在跨文件
       // 那一层买得到吞吐，同文件并发两次 ffprobe 只是把同一份网络读放大一倍。
       let langs: string[] | null = null
@@ -3346,15 +3373,21 @@ export class ScoutDaemonV2 {
 
     for (let i = 0; i < results.length; i++) {
       const r = results[i]
-      if (r.status === 'fulfilled') { if (r.value.wrote) ok++; continue }
+      if (r.status === 'fulfilled') {
+        // 预算跳过的行既不算 ok 也不算 failed：它没探过，行保持 NULL 等下次。
+        if ((r.value as { skipped?: boolean }).skipped) continue
+        if (r.value.wrote) ok++
+        continue
+      }
       failed++
       // 逐个记日志 + 落 last_error：事后排障要能分辨"这片子真没内嵌轨"与"ffprobe 坏了"。
       const reason = `probe: ${String(r.reason).slice(0, 200)}`
       try { markError.run(reason, Date.now(), paths[i]) } catch { /* 记账失败不许拖垮回填 */ }
       this.deps.log(`回填: probe 失败（隔离，留 NULL 待下轮重探）: ${paths[i]}: ${String(r.reason)}`)
     }
-    this.deps.log(`回填: embedded_langs ok=${ok} failed=${failed}`
-      + `（重判通路已置 NULL: ${rejudge.join('/')}，D17 / C43）`)
+    this.deps.log(`回填: embedded_langs ok=${ok} failed=${failed} 预算跳过=${budgetSkipped}`
+      + `（用时 ${Math.round((Date.now() - startedAt) / 1000)}s / 预算 ${Math.round(budgetMs / 1000)}s；`
+      + ` 重判通路已置 NULL: ${rejudge.join('/')}，D17 / C43）`)
   }
 
   /** C21 存量回填 pass：给 `works.provider_ids IS NULL` 的作品补 imdb（boot 一次，不进主循环）。
