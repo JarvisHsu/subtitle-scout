@@ -4252,6 +4252,33 @@ describe('ScoutDaemonV2 · D17 embedded_langs 存量回填 pass（C38 + C43）',
     db.close()
   })
 
+  it('🔴 G-1：探针永久不返回（模拟卡在 D 态的 ffprobe）→ 硬截止生效，扫描照常结束', async () => {
+    // 生产事故（2026-12-09）：三个 ffprobe 卡在 `wchan=request_wait_answer`（夸克 FUSE 上
+    // 不可中断的读），daemon 同步 await 它们 → 主循环停摆 25 分钟（CPU 0%、日志一行不打、
+    // 维护拍 / 校验 sweep / 巡检全部饿死）。关键点：`streamProbe` 里 execFile 的 timeout
+    // 只能发信号，**D 态进程杀不掉**，回调永远不来。所以截止必须加在 Promise 这一层。
+    const db = openDb(':memory:')
+    const fs = fakeFsWithProbe({ '/media': [P] }, { [P]: { mtimeMs: 5000, size: BIG } })
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      ...fs.deps,
+      probe: () => new Promise(() => {}),
+      probeDuration: () => new Promise(() => {}),
+      probeDeadlineMs: 40,
+    }))
+    const t0 = Date.now()
+    await scan(daemon)
+    // 没有截止的话这里会永远不返回（测试会超时），而不是断言失败——所以这条断言同时守住了
+    // "能结束"和"结束得快"两件事。
+    expect(Date.now() - t0).toBeLessThan(3000)
+    // 行必须已入库：截止只影响两列是否探到值，不影响扫描主流程。
+    const s = stateOf(db, P)
+    expect(s).toBeTruthy()
+    // 探不到值 = NULL（不是 '[]'）：不可用 ≠ 零轨，写成 '[]' 会让 judge 下次直接跳过找字幕。
+    expect(s.embedded_langs).toBeNull()
+    db.close()
+  })
+
   it('🔴 回填与 1b-3 的 probeNewOrChanged 不重复探同一批文件（boot 先跑，扫描后跑）', async () => {
     // 两个 pass 靠"这一行当前有没有 embedded_langs"天然分区：
     //  · 新增文件 boot 时还没有 files 行 → 回填的谓词看不见它 → 只被扫描探

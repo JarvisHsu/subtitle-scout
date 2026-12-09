@@ -276,6 +276,19 @@ export interface DaemonV2Deps {
    *  rclone WebDAV 的单文件 ffprobe 是 12-16s（~12s 是 CDN 延迟地板，串行不可优化），
    *  并发才买得到吞吐；而 CIFS NAS 上探针只 1.09s，高并发只是白白放大挂载压力。 */
   probeConcurrency?: number
+  /** G-1（2026-12-09）：**单次探针的硬截止**（毫秒，默认 120000）。
+   *
+   *  🔴 为什么必须有：`streamProbe` 里 execFile 的 `timeout` 只能给子进程发信号，
+   *  而**卡在 D 态（不可中断 I/O）的子进程杀不掉**。生产实测：夸克 FUSE 上三个 ffprobe
+   *  在 `wchan=request_wait_answer` 里挂了 12–20 分钟，daemon 同步 await 它们，
+   *  整个主循环停摆（CPU 0%、日志 25 分钟一行不打、维护拍/校验/巡检全部饿死）。
+   *  execFile 的 timeout 到期只发出 SIGTERM，进程还在 D 态 → 回调永远不来。
+   *
+   *  所以在这一层再加一道**Promise 截止**：到点按"不可用"处理（返回 null），
+   *  让扫描照常结束。泄漏的子进程由 rclone 的 `--timeout 60s` 兜底——
+   *  底层读操作报错返回后，子进程自己退出（rclone 已加该参数）。
+   *  测试用小值注入即可，不必等两分钟。 */
+  probeDeadlineMs?: number
   /** R24：字幕存在性探针。测试用注入点——测试要能数 stat 调用次数才能守住"未到点的文件
    *  一次 stat 都不许发"这条性能红线（115 FUSE 上全量复核是几万文件 × 60 次 stat）。 */
   fileExists?: (path: string) => boolean
@@ -3105,6 +3118,26 @@ export class ScoutDaemonV2 {
    *  逐文件 try/catch + allSettled 语义（mapWithConcurrency 已是 allSettled）：一个损坏文件
    *  或一次网盘超时不许掀翻整轮巡检（ingest 的既有铁律）。失败行留 NULL，天然进入下轮/回填的
    *  重试范围，不需要额外记账。 */
+  /** G-1（2026-12-09）：给探针套一道 **Promise 截止**，避免 D 态子进程把主循环无限期挂住。
+   *  语义：到点按"不可用"返回 null（与 streamProbe 的三态契约一致），**不吞异常**——
+   *  探针抛错仍然冒泡，`failed` 计数照旧。 */
+  private withProbeDeadline<T>(p: Promise<T>, onTimeout: () => void): Promise<T | null> {
+    const ms = this.deps.probeDeadlineMs ?? 120_000
+    return new Promise<T | null>((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        onTimeout()
+        resolve(null)
+      }, ms)
+      p.then(
+        (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v) } },
+        (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e) } },
+      )
+    })
+  }
+
   private async probeNewOrChanged(paths: string[]): Promise<void> {
     const probe = this.deps.probe
     const probeDuration = this.deps.probeDuration
@@ -3129,7 +3162,9 @@ export class ScoutDaemonV2 {
       let langs: string[] | null = null
       let duration: number | null = null
       if (probe) {
-        const tracks = await probe(p)
+        const tracks = await this.withProbeDeadline(probe(p), () => {
+          this.deps.log(`scan: probe 超过 ${this.deps.probeDeadlineMs ?? 120_000}ms 未返回，按"不可用"处理（子进程交 rclone --timeout 兜底退出）: ${p}`)
+        })
         // 剔图形字幕轨（PGS/DVD/DVB/XSub 是位图叠加，没法当文本比对）与无语言标签的轨——
         // 复用 ingest.ts usableEmbeddedLangs 的同一套"图形字幕不算覆盖"裁决。不剔的话
         // judge 规则 2 会把一条读不了的 PGS 中文轨当成"已有内嵌中字"，永久跳过找字幕。
@@ -3138,7 +3173,11 @@ export class ScoutDaemonV2 {
           langs = [...new Set(tracks.filter((t) => !t.isImageBased && t.lang !== null).map((t) => t.lang as string))]
         }
       }
-      if (probeDuration) duration = await probeDuration(p)
+      if (probeDuration) {
+        duration = await this.withProbeDeadline(probeDuration(p), () => {
+          this.deps.log(`scan: probeDuration 超过 ${this.deps.probeDeadlineMs ?? 120_000}ms 未返回，按"不可用"处理: ${p}`)
+        })
+      }
       // 探测失败（null）不写 '[]'、也不覆盖已有值为 NULL——这里 langs/duration 本轮必然是
       // 该文件的最新事实（指纹刚变过，旧值已在 upsert 里被清），直写即可。
       write.run(langs === null ? null : JSON.stringify(langs), duration, Date.now(), p)
@@ -3263,7 +3302,9 @@ export class ScoutDaemonV2 {
       let langs: string[] | null = null
       let duration: number | null = null
       if (probe) {
-        const tracks = await probe(p)
+        const tracks = await this.withProbeDeadline(probe(p), () => {
+          this.deps.log(`backfill: probe 超过 ${this.deps.probeDeadlineMs ?? 120_000}ms 未返回，按"不可用"处理: ${p}`)
+        })
         // 剔图形字幕轨与无语言标签的轨，复用 probeNewOrChanged 的同一套裁决（不剔的话 judge
         // 规则 2 会把一条读不了的 PGS 中文轨当成"已有内嵌中字"，永久跳过找字幕）。
         // tracks 为 null（探测不可用）时保持 langs=null，绝不折叠成 []。
@@ -3271,7 +3312,11 @@ export class ScoutDaemonV2 {
           langs = [...new Set(tracks.filter((t) => !t.isImageBased && t.lang !== null).map((t) => t.lang as string))]
         }
       }
-      if (probeDuration) duration = await probeDuration(p)
+      if (probeDuration) {
+        duration = await this.withProbeDeadline(probeDuration(p), () => {
+          this.deps.log(`backfill: probeDuration 超过 ${this.deps.probeDeadlineMs ?? 120_000}ms 未返回，按"不可用"处理: ${p}`)
+        })
+      }
       // langs 仍为 null（探针不可用）时**不写**：写了就等于把这一行从 `embedded_langs IS NULL`
       // 的重试范围里删掉，而我们其实什么也没探到。留着 NULL 下次 boot 再试。
       // 反过来 langs 为 [] 必须写：那是"探过、确认零轨"，不写就是每次启动重探，永不收敛。
