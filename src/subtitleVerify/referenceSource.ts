@@ -382,7 +382,21 @@ async function trySibling(
   const candidates: Candidate[] = []
   let unreadable = 0
   let unparsable = 0
-  for (const path of candidatePaths) {
+  // G-34（2026-12-10）：**候选数上限**。
+  //
+  // 生产实测：某剧整季 12 集平铺在一个目录，字幕命名是 `01.zh-Hans.ass` 这种**不含集号**的形式
+  // → `episodeCodeOf` 解析出 null → 集号闸整体失效（那段代码的注释已说明"解析不出时退回原行为"）
+  // → 12 个候选全部被逐个 `readSubtitleText`。
+  // 而单次读失败现在要等 20 秒（G-20 的超时），两三个读不动就吃满 90s 的 item 超时，
+  // 于是**该目录下每一集都超时**（生产上 4469/4471/4472/4473/4478 全部 90s）。
+  //
+  // 参考源是"尽力而为"的查找：候选再多，只要前几个里没有能用的，
+  // 后面的也不值得把主流程的时间耗光。取 4 是一个保守上限——
+  // 同集多语种字幕通常 1~3 个，4 已覆盖正常场景。
+  const MAX_SIBLING_CANDIDATES = 4
+  const limited = candidatePaths.slice(0, MAX_SIBLING_CANDIDATES)
+  const droppedCandidates = candidatePaths.length - limited.length
+  for (const path of limited) {
     let text: string | null
     try {
       text = await readSubtitleText(path)
@@ -401,6 +415,8 @@ async function trySibling(
   const notes: string[] = []
   if (unreadable > 0) notes.push(`${unreadable} unreadable`)
   if (unparsable > 0) notes.push(`${unparsable} unparsable`)
+  // G-34：把"被上限挡掉的候选数"记进 detail，排障时能看出参考源是否根本没找全
+  if (droppedCandidates > 0) notes.push(`${droppedCandidates} candidates skipped by cap`)
 
   const best = pickClosest(candidates, targetCueCount)
   if (best === null) {
