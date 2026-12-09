@@ -151,6 +151,27 @@ describe('SubtitleVerifyRepo', () => {
       repo.upsertVerifyResult({ ...shifted, subtitleHash: null })
       expect(repo.needsRecheck('tmdb:100/s1e1', '/media/ep1.zh.srt', 'hash-a')).toBe(true)
     })
+
+    it('🔴 G-2：unverifiable 不是结论 → 冷却窗后即使路径哈希没变也必须重检', () => {
+      // 生产事故（2026-12-09）：挂载失效期间跑出的 46 条 unverifiable，detail 是
+      // "our subtitle unreadable or has no cues" —— 那是环境故障，与字幕内容无关。
+      // 旧实现只看 path+hash，于是这 46 条**永远不会被重检**：我把 checked_at 归零也没用，
+      // 下一轮 sweep 打出 `检查 0 / 跳过 20`（选出来了、被 needsRecheck 全拒）。
+      const old = Date.now() - 8 * 24 * 3_600_000 // 超过 VERIFY_RECHECK_UNVERIFIABLE_MS（7 天）
+      repo.upsertVerifyResult({ ...shifted, verdict: 'unverifiable', checkedAt: old })
+      expect(repo.needsRecheck('tmdb:100/s1e1', '/media/ep1.zh.srt', 'hash-a')).toBe(true)
+    })
+
+    it('🔴 G-2 反向：unverifiable 但刚检过 → 冷却窗内不重复烧预算', () => {
+      repo.upsertVerifyResult({ ...shifted, verdict: 'unverifiable', checkedAt: Date.now() })
+      expect(repo.needsRecheck('tmdb:100/s1e1', '/media/ep1.zh.srt', 'hash-a')).toBe(false)
+    })
+
+    it('aligned/shifted 是有信息的结论 → 仍然只看哈希，不因时间流逝而重检', () => {
+      const old = Date.now() - 30 * 24 * 3_600_000
+      repo.upsertVerifyResult({ ...shifted, verdict: 'aligned', checkedAt: old })
+      expect(repo.needsRecheck('tmdb:100/s1e1', '/media/ep1.zh.srt', 'hash-a')).toBe(false)
+    })
   })
 
   describe('listShiftedWithMedia (Plan C：Triage/Library 偏移行的数据源)', () => {
