@@ -132,6 +132,13 @@ export async function verifySubtitleAlignment(
   // unverifiable，下次也得靠它判断文件有没有变），spans 拿不到就没得比。
   const subtitleHash = await hashSubtitle(subtitlePath)
 
+  // G-30（2026-12-10）：哈希为 null 时**不做那次重试**（但判读照做——既有契约不变）。
+  // 生产实测（22:54~23:00）sweep 每条恰好 90s 超时，相邻两条相隔正好 90 秒。算式：
+  //   hashSubtitle(20s) + loadOurSpans(20s) + 重试(20s) + findReference(20s) ≈ 80s
+  // 一个读不动的文件要花 80 秒才被判失败，480s 预算只够处理 6~12 条。
+  // 既然紧接着的哈希读刚刚失败，立刻重试大概率还是失败——省下这 20 秒。
+  const hashReadFailed = subtitleHash === null
+
   // **待检侧先于参考源**，刻意的顺序：自己都解析不出 cue 时，参考源那一层可能要串行 spawn
   // 数条 ffmpeg（最坏数分钟，见 referenceSource.ts 头注释）去换一个注定用不上的答案。
   //
@@ -146,7 +153,7 @@ export async function verifySubtitleAlignment(
   //     一次重试的成本远低于把整条漏检到下一轮（15 分钟后）。
   //     ENOENT 不重试：文件不在就是不在，重试只是白等。
   let ourLoaded = await loadOurSpansDetailed(subtitlePath)
-  if (ourLoaded.kind === 'unreadable' && ourLoaded.code !== 'ENOENT') {
+  if (ourLoaded.kind === 'unreadable' && ourLoaded.code !== 'ENOENT' && !hashReadFailed) {
     await new Promise((r) => setTimeout(r, 300))
     ourLoaded = await loadOurSpansDetailed(subtitlePath)
   }
