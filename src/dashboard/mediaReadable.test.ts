@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { aggregateMediaReadable, computeMediaReadable, buildRootHealth } from './server.js'
+import { aggregateMediaReadable, computeMediaReadable, buildRootHealth, buildReadinessHint } from './server.js'
 
 /** R6（2026-12-08）：媒体可读性聚合判据。
  *
@@ -60,5 +60,23 @@ describe('computeMediaReadable（从 media_roots 行直算）', () => {
     const rows = [{ path: '/a', last_error: null, last_checked_at: now - 1 }]
     expect(buildRootHealth(rows, now)[0].ok).toBe(true)
     expect(computeMediaReadable(rows, now)).toBe(true)
+  })
+})
+
+describe('G-26: ready 503 must carry an actionable human-readable hint', () => {
+  it('ENOTCONN -> says mount is disconnected and watchdog will fix it', () => {
+    const h = buildReadinessHint([{ path: '/mnt/quark/a', lastError: 'read error ENOTCONN' }])
+    expect(h).toContain('mount-watchdog')
+  })
+  it('401/cookie -> points at upstream session/credentials', () => {
+    const h = buildReadinessHint([{ path: '/mnt/quark', lastError: 'WebDAV 401 Unauthorized' }])
+    expect(h).toContain('cookie')
+  })
+  it('UNKNOWN error -> passes through verbatim, never invents a cause', () => {
+    const raw = 'some totally unknown failure'
+    expect(buildReadinessHint([{ path: '/mnt/quark', lastError: raw }])).toBe(raw)
+  })
+  it('no failing roots -> null', () => {
+    expect(buildReadinessHint([])).toBeNull()
   })
 })
