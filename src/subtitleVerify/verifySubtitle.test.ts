@@ -92,24 +92,29 @@ describe('verifySubtitleAlignment — 三值判读', () => {
     })
   })
 
-  describe('unverifiable：待检字幕自己就读不出来', () => {
-    it('待检字幕读不动 → unverifiable', async () => {
-      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ourSpans: null }))
-      expect(r.verdict).toBe('unverifiable')
-      expect(r.detail).toContain('unreadable')
+  describe('G-16：待检字幕自己就读不出来', () => {
+    it('🔴 读不动（毫秒级失败）→ **抛异常**，不落库（留待重试）', async () => {
+      // 契约变更（2026-12-10）：旧实现把"读失败"和"没有 cue"合并成一句
+      // "our subtitle unreadable or has no cues" 落库。生产实测 58 行带着这句，
+      // 抽查 5 个文件全都可读、cue 601~1049 —— 全是 FUSE 瞬时读失败被记成永久结论。
+      // runVerifySweep 对**抛异常**的条目刻意不写库（写了会让 needsRecheck 认为"检过了"）。
+      await expect(verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ourSpans: null })))
+        .rejects.toThrow(/unreadable/)
     })
 
-    it('待检字幕解析出 0 条 cue → unverifiable', async () => {
+    it('🔴 读到了但解析出 0 条 cue → unverifiable（这是结论，可落库）', async () => {
       const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ourSpans: [] }))
       expect(r.verdict).toBe('unverifiable')
+      expect(r.detail).toContain('no cues')
     })
 
     it('待检侧先于参考源：自己读不出时不去找参考源（① 层最坏要 spawn 数条 ffmpeg）', async () => {
       let called = false
-      await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      // G-16 后这里会抛（读不到=不落库），但顺序不变：抛之前绝不能去找参考源。
+      await expect(verifySubtitleAlignment('/v.mkv', '/s.srt', {
         ...opts({ ourSpans: null }),
         findReference: async () => { called = true; return embeddedRef },
-      })
+      })).rejects.toThrow()
       expect(called).toBe(false)
     })
   })

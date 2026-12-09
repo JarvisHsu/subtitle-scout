@@ -70,11 +70,35 @@ export async function hashSubtitleContent(path: string): Promise<string | null> 
 }
 
 /** 读 + 解码 + 解析 + 剥成 spans 的一条龙。读不到/解析不出 cue 时返回 null
- *  （0 条 cue 与读失败对调用方是同一件事：拿不到可用的时间轴）。 */
+ *  （0 条 cue 与读失败对调用方是同一件事：拿不到可用的时间轴）。
+ *
+ *  ⚠️ 需要区分这两种情况的调用方请用 `loadSpansDetailed`。 */
 export async function loadSpans(path: string): Promise<SpeechSpan[] | null> {
+  const r = await loadSpansDetailed(path)
+  return r.kind === 'ok' ? r.spans : null
+}
+
+/**
+ * G-16（2026-12-10）：**区分"读不到"与"没有 cue"**的三态版本。
+ *
+ * 为什么必须分开：`loadSpans` 把两者都归一成 null，于是 `verifySubtitle` 只能写一句
+ * "our subtitle unreadable or has no cues"——这既掩盖了瞬时读失败，也让排障无法判断
+ * 该重试还是该认命。生产实测（2026-12-10 03:41）58 行带着这句结论，抽查 5 个文件：
+ * 全都存在、可读、cue 数 601~1049 —— **是 FUSE 瞬时读失败被记成了永久结论**。
+ *
+ * 语义与消费者：
+ *  · `unreadable` = 我们不知道（环境问题）→ 调用方应当**不落库**，留给下次重试；
+ *  · `no-cues`   = 读到了但解析不出任何时段（可能真是空字幕/纯图形轨）→ 可落库。
+ */
+export type LoadSpansResult =
+  | { kind: 'ok'; spans: SpeechSpan[] }
+  | { kind: 'unreadable' }
+  | { kind: 'no-cues' }
+
+export async function loadSpansDetailed(path: string): Promise<LoadSpansResult> {
   const text = await readSubtitleText(path)
-  if (text === null) return null
+  if (text === null) return { kind: 'unreadable' }
   const cues = parseCues(text)
-  if (cues.length === 0) return null
-  return toSpans(cues)
+  if (cues.length === 0) return { kind: 'no-cues' }
+  return { kind: 'ok', spans: toSpans(cues) }
 }

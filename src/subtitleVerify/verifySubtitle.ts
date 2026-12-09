@@ -27,7 +27,8 @@ import {
   type ReferenceSource,
 } from './referenceSource.js'
 import {
-  loadSpans as defaultLoadSpans,
+  loadSpansDetailed as defaultLoadSpansDetailed,
+  type LoadSpansResult,
   hashSubtitleContent as defaultHashSubtitleContent,
 } from './subtitleSpans.js'
 import type { SubtitleVerdict, SubtitleVerifyRepo } from '../v2/subtitleVerifyRepo.js'
@@ -80,6 +81,8 @@ export interface VerifySubtitleOpts {
     subtitlePath: string,
   ) => Promise<ReferenceSource | null>
   loadOurSpans?: (path: string) => Promise<SpeechSpan[] | null>
+  /** G-16：三态加载器（区分 unreadable / no-cues）。生产走它；只注入 loadOurSpans 时降级映射。 */
+  loadOurSpansDetailed?: (path: string) => Promise<LoadSpansResult>
   detect?: (ref: readonly SpeechSpan[], ours: readonly SpeechSpan[]) => AlignDetectResult
   hashSubtitle?: (path: string) => Promise<string | null>
   /**
@@ -109,7 +112,18 @@ export async function verifySubtitleAlignment(
   const findReference = opts?.findReference
     ?? ((v: string, s: string) =>
       defaultFindReferenceSource(v, s, { skipEmbeddedTier: opts?.skipEmbeddedTier === true }))
-  const loadOurSpans = opts?.loadOurSpans ?? defaultLoadSpans
+  // G-16：优先用三态加载器；只有老注入点（loadOurSpans）时按它的语义降级映射——
+  // 老契约的 null 无法区分数值，**保守映射成 unreadable**（不落库、可重试），
+  // 而不是继续把"读不到"写成结论。
+  const loadOurSpansDetailed = opts?.loadOurSpansDetailed ?? (async (p: string): Promise<LoadSpansResult> => {
+    if (opts?.loadOurSpans) {
+      const spans = await opts.loadOurSpans(p)
+      if (spans === null) return { kind: 'unreadable' }
+      if (spans.length === 0) return { kind: 'no-cues' }
+      return { kind: 'ok', spans }
+    }
+    return defaultLoadSpansDetailed(p)
+  })
   const detect = opts?.detect ?? defaultDetectOffset
   const hashSubtitle = opts?.hashSubtitle ?? defaultHashSubtitleContent
 
@@ -119,10 +133,23 @@ export async function verifySubtitleAlignment(
 
   // **待检侧先于参考源**，刻意的顺序：自己都解析不出 cue 时，参考源那一层可能要串行 spawn
   // 数条 ffmpeg（最坏数分钟，见 referenceSource.ts 头注释）去换一个注定用不上的答案。
-  const ourSpans = await loadOurSpans(subtitlePath)
-  if (ourSpans === null || ourSpans.length === 0) {
-    return unverifiable('our subtitle unreadable or has no cues', subtitleHash)
+  //
+  // G-16：这里必须**区分"读不到"与"没有 cue"**。
+  //  · 读不到 = 环境问题（FUSE 抖动/瞬时失败）⇒ **抛异常**，让 runVerifySweep 按"检测失败"
+  //    处理——它刻意不落库（见 verifySweep.ts 的 `result.failed++` 分支注释：写一行假的
+  //    unverifiable 会让 needsRecheck 认为"检过了"，从此不再重试）。
+  //  · 没有 cue = 读到了但解析不出时段 ⇒ 可以落库的结论。
+  // 生产实测（2026-12-10 03:41）：58 行带着旧的合并文案，抽查 5 个文件全都可读、cue 601~1049，
+  // 全是瞬时读失败被记成了永久结论。合并两态正是那次误诊的根。
+  const ourLoaded = await loadOurSpansDetailed(subtitlePath)
+  if (ourLoaded.kind === 'unreadable') {
+    // 抛而不是落库：这不是结论，是"我们没读到"。
+    throw new Error(`our subtitle unreadable (transient? retryable): ${subtitlePath}`)
   }
+  if (ourLoaded.kind === 'no-cues') {
+    return unverifiable('our subtitle has no cues (text parsed, 0 speech spans)', subtitleHash)
+  }
+  const ourSpans = ourLoaded.spans
 
   const reference = await findReference(videoPath, subtitlePath)
   // 无参考源 → 诚实判"无法验证"（UI 显示绿色，不是黄色：我们没发现问题，
