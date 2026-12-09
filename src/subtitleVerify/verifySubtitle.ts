@@ -118,7 +118,8 @@ export async function verifySubtitleAlignment(
   const loadOurSpansDetailed = opts?.loadOurSpansDetailed ?? (async (p: string): Promise<LoadSpansResult> => {
     if (opts?.loadOurSpans) {
       const spans = await opts.loadOurSpans(p)
-      if (spans === null) return { kind: 'unreadable' }
+      // 老契约无法给出错误码：标 'UNKNOWN'（而不是伪装成某个具体 errno）。
+      if (spans === null) return { kind: 'unreadable', code: 'UNKNOWN' }
       if (spans.length === 0) return { kind: 'no-cues' }
       return { kind: 'ok', spans }
     }
@@ -134,17 +135,24 @@ export async function verifySubtitleAlignment(
   // **待检侧先于参考源**，刻意的顺序：自己都解析不出 cue 时，参考源那一层可能要串行 spawn
   // 数条 ffmpeg（最坏数分钟，见 referenceSource.ts 头注释）去换一个注定用不上的答案。
   //
-  // G-16：这里必须**区分"读不到"与"没有 cue"**。
+  // G-16/G-18：这里必须**区分"读不到"与"没有 cue"**。
   //  · 读不到 = 环境问题（FUSE 抖动/瞬时失败）⇒ **抛异常**，让 runVerifySweep 按"检测失败"
-  //    处理——它刻意不落库（见 verifySweep.ts 的 `result.failed++` 分支注释：写一行假的
-  //    unverifiable 会让 needsRecheck 认为"检过了"，从此不再重试）。
+  //    处理——它刻意不落库（见 verifySweep.ts 的 `result.failed++` 分支注释）。
   //  · 没有 cue = 读到了但解析不出时段 ⇒ 可以落库的结论。
-  // 生产实测（2026-12-10 03:41）：58 行带着旧的合并文案，抽查 5 个文件全都可读、cue 601~1049，
-  // 全是瞬时读失败被记成了永久结论。合并两态正是那次误诊的根。
-  const ourLoaded = await loadOurSpansDetailed(subtitlePath)
+  //
+  // G-18 加的两件事，针对"生产上一轮 90% 读失败"：
+  //  ① 抛出的错误里带上 **errno code**（此前被 readSubtitleText 吞掉，只能猜）；
+  //  ② 非 ENOENT 的读失败**重试一次**（+300ms 退避）。字幕都是 100KB 级的小文件，
+  //     一次重试的成本远低于把整条漏检到下一轮（15 分钟后）。
+  //     ENOENT 不重试：文件不在就是不在，重试只是白等。
+  let ourLoaded = await loadOurSpansDetailed(subtitlePath)
+  if (ourLoaded.kind === 'unreadable' && ourLoaded.code !== 'ENOENT') {
+    await new Promise((r) => setTimeout(r, 300))
+    ourLoaded = await loadOurSpansDetailed(subtitlePath)
+  }
   if (ourLoaded.kind === 'unreadable') {
-    // 抛而不是落库：这不是结论，是"我们没读到"。
-    throw new Error(`our subtitle unreadable (transient? retryable): ${subtitlePath}`)
+    // 抛而不是落库：这不是结论，是"我们没读到"。code 进消息，供排障区分瞬时/永久。
+    throw new Error(`our subtitle unreadable [${ourLoaded.code}] (retryable): ${subtitlePath}`)
   }
   if (ourLoaded.kind === 'no-cues') {
     return unverifiable('our subtitle has no cues (text parsed, 0 speech spans)', subtitleHash)

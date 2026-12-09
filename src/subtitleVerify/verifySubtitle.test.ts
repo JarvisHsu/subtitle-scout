@@ -108,6 +108,31 @@ describe('verifySubtitleAlignment — 三值判读', () => {
       expect(r.detail).toContain('no cues')
     })
 
+    it('🔴 G-18：非 ENOENT 的读失败**重试一次**，第二次成功就正常出结论', async () => {
+      // 生产实测（04:18Z）一轮 sweep 90% 读失败，但同样的文件单独读全部成功
+      // ⇒ 瞬时争用。重试一次的成本远低于漏检到下一轮（15 分钟后）。
+      let calls = 0
+      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+        ...opts({ score: 0.99, offsetMs: 5000 }),
+        loadOurSpansDetailed: async () => {
+          calls++
+          if (calls === 1) return { kind: 'unreadable', code: 'ETIMEDOUT' }
+          return { kind: 'ok', spans: [{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 3000 }] }
+        },
+      })
+      expect(calls).toBe(2)
+      expect(r.verdict).toBe('shifted')
+    })
+
+    it('🔴 G-18：ENOENT **不重试**（文件不在就别白等），且错误消息带 errno', async () => {
+      let calls = 0
+      await expect(verifySubtitleAlignment('/v.mkv', '/s.srt', {
+        ...opts({}),
+        loadOurSpansDetailed: async () => { calls++; return { kind: 'unreadable', code: 'ENOENT' } },
+      })).rejects.toThrow(/ENOENT/)
+      expect(calls).toBe(1)
+    })
+
     it('待检侧先于参考源：自己读不出时不去找参考源（① 层最坏要 spawn 数条 ffmpeg）', async () => {
       let called = false
       // G-16 后这里会抛（读不到=不落库），但顺序不变：抛之前绝不能去找参考源。

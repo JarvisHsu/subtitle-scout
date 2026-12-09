@@ -38,18 +38,36 @@ export function toSpans(cues: readonly Cue[]): SpeechSpan[] {
 }
 
 /**
- * 读 + 解码合成一步：调用方只关心"拿到可解析的文本"，编码探测是实现内部的事。
+ * G-18（2026-12-10）：带**错误码**的读取。
  *
- * 走 readFileSync + decodeToUtf8（字幕编码五花八门：GBK/BIG5/UTF-16，朴素按 utf-8 读会把
- * 合法中文变成乱码，解析出 0 条 cue 而误判"无参考源"）。任何失败（不存在/无权限/解不出）
- * 返回 null，不抛——一个读不动的候选文件不该让整次检测失败。
+ * 为什么必须带出来：上一版 `readSubtitleText` 把异常整个吞掉（`catch { return null }`），
+ * 于是上层只能写"读不到"，**无法区分 ETIMEDOUT / EIO / ENOENT**。生产实测
+ * （2026-12-10 04:18Z）一轮 sweep 90% 读失败，而把同样 6 个文件逐个读一遍全部成功——
+ * 因为看不到错误码，只能猜"可能是读争用"，无法定论。诊断断层必须先补上。
+ *
+ * code 取 Node 的 `errno.code`（ETIMEDOUT/EIO/ENOENT/EACCES…），拿不到时为 'UNKNOWN'。
  */
-export async function readSubtitleText(path: string): Promise<string | null> {
+export type ReadResult = { ok: true; text: string } | { ok: false; code: string }
+
+export function readSubtitleTextWithReason(path: string): ReadResult {
   try {
-    return decodeToUtf8(readFileSync(path)).data.toString('utf8')
-  } catch {
-    return null
+    return { ok: true, text: decodeToUtf8(readFileSync(path)).data.toString('utf8') }
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code
+    return { ok: false, code: typeof code === 'string' && code.length > 0 ? code : 'UNKNOWN' }
   }
+}
+
+/** 读 + 解码合成一步：调用方只关心"拿到可解析的文本"，编码探测是实现内部的事。
+ *
+ *  走 readFileSync + decodeToUtf8（字幕编码五花八门：GBK/BIG5/UTF-16，朴素按 utf-8 读会把
+ *  合法中文变成乱码，解析出 0 条 cue 而误判"无参考源"）。任何失败（不存在/无权限/解不出）
+ *  返回 null，不抛——一个读不动的候选文件不该让整次检测失败。
+ *
+ *  需要知道**失败原因**时用 `readSubtitleTextWithReason`。 */
+export async function readSubtitleText(path: string): Promise<string | null> {
+  const r = readSubtitleTextWithReason(path)
+  return r.ok ? r.text : null
 }
 
 /**
@@ -92,13 +110,13 @@ export async function loadSpans(path: string): Promise<SpeechSpan[] | null> {
  */
 export type LoadSpansResult =
   | { kind: 'ok'; spans: SpeechSpan[] }
-  | { kind: 'unreadable' }
+  | { kind: 'unreadable'; code: string }
   | { kind: 'no-cues' }
 
 export async function loadSpansDetailed(path: string): Promise<LoadSpansResult> {
-  const text = await readSubtitleText(path)
-  if (text === null) return { kind: 'unreadable' }
-  const cues = parseCues(text)
+  const r = readSubtitleTextWithReason(path)
+  if (!r.ok) return { kind: 'unreadable', code: r.code }
+  const cues = parseCues(r.text)
   if (cues.length === 0) return { kind: 'no-cues' }
   return { kind: 'ok', spans: toSpans(cues) }
 }
