@@ -437,9 +437,25 @@ describe('verifySweep', () => {
     it('全部失败也不抛（daemon 的既有纪律：一条坏字幕不能炸后台循环）', async () => {
       for (let i = 1; i <= 3; i++) seedEpisode(`ep${i}`, 'covered')
       const verify = vi.fn(async () => { throw new Error('boom') })
+      // G-17 后：连续 3 条失败且零成功 ⇒ 判定媒体链路不可用、中止本轮（仍不抛）。
+      // 实测依据（2026-12-10 20:01:39.079~.085Z）：13 条失败全在 6 毫秒内 —— 同一次挂载抖动。
       await expect(runVerifySweep(makeDeps({ verify }))).resolves.toEqual({
-        checked: 0, skipped: 0, failed: 3, budgetSkipped: 0,
+        checked: 0, skipped: 0, failed: 3, budgetSkipped: 0, abortedByMediaChain: true,
       })
+    })
+
+    it('🔴 G-17：连续失败但中途成功过一条 ⇒ **不中止**（那是坏字幕，不是链路问题）', async () => {
+      for (let i = 1; i <= 5; i++) seedEpisode(`ep${i}`, 'covered')
+      let n = 0
+      // 前两条失败，第三条成功，之后继续：不应触发中止
+      const verify = vi.fn(async () => {
+        n++
+        if (n <= 2) throw new Error('boom')
+        return { verdict: 'aligned' as const, offsetMs: null, score: 1, referenceTier: 'sibling', detail: 'x', subtitleHash: 'h' }
+      })
+      const r = await runVerifySweep(makeDeps({ verify }))
+      expect(r.abortedByMediaChain).toBeUndefined()
+      expect(r.checked).toBeGreaterThan(0)
     })
 
     it('单条超时被计为失败并继续（且不落库——不知道结论时写假结论会让它永不重试）', async () => {

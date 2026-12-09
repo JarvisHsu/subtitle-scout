@@ -117,6 +117,13 @@ export const VERIFY_SWEEP_BUDGET_MS = 8 * 60_000
  * env `VERIFY_SWEEP_EVERY_MIN` 覆盖——运维要临时停掉节流做一次全量铺，不必改代码重编。
  */
 export const VERIFY_SWEEP_EVERY_MS = 15 * 60_000
+/** G-17：连续失败多少条就判定"媒体链路不可用"并中止本轮。
+ *
+ *  取 3：单条坏字幕很常见（编码怪异、空文件、真没 cue），不足以指向链路故障；
+ *  而"连续 3 条全部抛异常、且本轮一条都没成功"在生产上只有一种成因——那一刻整个挂载读不了。
+ *  实测依据（2026-12-10 20:01:39.079~.085Z）：13 条失败全部落在 6 毫秒内，
+ *  这不是 13 个字幕各自坏了，是同一次挂载抖动。 */
+export const CONSECUTIVE_FAILURE_ABORT = 3
 
 /**
  * 单条目超时。超时按"这条检测失败"处理（记 log、继续下一条），不写库——
@@ -361,6 +368,8 @@ export interface VerifySweepResult {
   failed: number
   /** 因墙钟预算耗尽而没被开工的条数。 */
   budgetSkipped: number
+  /** G-17：本轮是否因"连续失败且零成功"被判定为媒体链路不可用而提前中止。 */
+  abortedByMediaChain?: boolean
 }
 
 /** 给一个 promise 套超时。超时**不取消**底层工作（extractEmbeddedSubtitle 不收 AbortSignal），
@@ -388,6 +397,8 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
   const budgetMs = deps.budgetMs ?? VERIFY_SWEEP_BUDGET_MS
   const itemTimeoutMs = deps.itemTimeoutMs ?? VERIFY_SWEEP_ITEM_TIMEOUT_MS
   const result: VerifySweepResult = { checked: 0, skipped: 0, failed: 0, budgetSkipped: 0 }
+  // G-17：连续失败计数（成功一条即清零）。见下面 catch 分支的论证。
+  let consecutiveFailures = 0
 
   // v2 候选查询（注入 resolveSidecar 即启用）。不注入时保持旧行为，见 VerifySweepDeps 的说明。
   const nowAt = deps.now()
@@ -425,9 +436,26 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
       // 失败不阻塞：记一行继续下一条。刻意**不落库**——超时/异常意味着我们不知道结论，
       // 写一行假的 unverifiable 会让 needsRecheck 认为"检过了"，从此再也不重试。
       result.failed++
+      consecutiveFailures++
       const msg = error instanceof Error ? error.message : String(error)
       deps.log(`verify sweep: item ${c.itemId} 检测失败（隔离，继续下一条）：${msg}`)
+      // G-17（2026-12-10）：**连续失败 = 媒体链路整体不可用，不是逐条的问题**。
+      // 生产实测（20:01:39.079~.085Z）：13 条失败全部落在 6 毫秒内，说明那一刻整个挂载读不了
+      // （rclone 抖动/FUSE 短暂不可用），而不是 13 个字幕各自坏了。
+      // 没有这道闸时，sweep 会在挂载故障期间把整批条目挨个烧成 failed（虽然不落库，
+      // 但白白耗掉本轮窗口，且日志被 13 行同样的噪音刷满）。连续 3 条失败就中止，
+      // 给一条能看懂的原因，把窗口留给下次挂载恢复后。
+      if (result.checked === 0 && consecutiveFailures >= CONSECUTIVE_FAILURE_ABORT) {
+        deps.log(
+          `verify sweep: 连续 ${consecutiveFailures} 条失败且本轮尚未成功任何一条`
+          + ` → 判定媒体链路当前不可用，中止本轮（剩余 ${candidates.length - index - 1} 条留给下一轮）`,
+        )
+        result.abortedByMediaChain = true
+        break
+      }
+      continue
     }
+    consecutiveFailures = 0
   }
 
   return result
