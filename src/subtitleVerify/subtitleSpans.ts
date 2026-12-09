@@ -8,7 +8,7 @@
  *
  * 纯读取，无写盘、无 console。
  */
-import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { decodeToUtf8 } from '../files/subtitleEncoding.js'
 import { parseSrtCues, parseAssCues, type Cue } from '../files/subtitleInspect.js'
@@ -47,13 +47,42 @@ export function toSpans(cues: readonly Cue[]): SpeechSpan[] {
  *
  * code 取 Node 的 `errno.code`（ETIMEDOUT/EIO/ENOENT/EACCES…），拿不到时为 'UNKNOWN'。
  */
+/**
+ * G-20（2026-12-10）：改成**异步 + 超时**的读取。
+ *
+ * 为什么这不是优化而是修 bug：原来用 `readFileSync` 同步读 FUSE 上的字幕，**没有任何超时**。
+ * 一旦某个读卡在挂载上，整个 Node 事件循环被冻住 —— 生产实测（06:27）同一时刻：
+ * ```
+ *   HTTP /api/v2/ready  -> 000     （应用不响应）
+ *   docker exec echo ok -> ok      （容器进程正常）
+ *   容器内 DB 查询       -> ok      （Node 运行时正常、SQLite 正常）
+ *   宿主 D 态进程        -> 1 个 ffprobe
+ * ```
+ * 容器活、DB 活、只有事件循环死。而且那个 D 态进程让 `docker restart` / `rm -f` 都杀不掉容器，
+ * 只能「停 rclone 释放 FUSE → 重建容器」才能恢复。今晚反复停机的根因就是这个。
+ *
+ * 现在：`fs/promises.readFile` + `AbortSignal.timeout`。卡住的读最多占住一个 await，
+ * 事件循环继续跑，HTTP 探针照常应答 —— 这才是"一个坏文件不该让整个服务躺下"。
+ *
+ * 超时取 20s：字幕都是 100~200KB 的小文件，健康读是毫秒级；20s 已是极端余量。
+ */
+export const SUBTITLE_READ_TIMEOUT_MS = 20_000
+
 export type ReadResult = { ok: true; text: string } | { ok: false; code: string }
 
-export function readSubtitleTextWithReason(path: string): ReadResult {
+export async function readSubtitleTextWithReason(
+  path: string,
+  timeoutMs: number = SUBTITLE_READ_TIMEOUT_MS,
+): Promise<ReadResult> {
   try {
-    return { ok: true, text: decodeToUtf8(readFileSync(path)).data.toString('utf8') }
+    const buf = await readFile(path, { signal: AbortSignal.timeout(timeoutMs) })
+    return { ok: true, text: decodeToUtf8(buf).data.toString('utf8') }
   } catch (e) {
-    const code = (e as NodeJS.ErrnoException)?.code
+    const err = e as NodeJS.ErrnoException
+    // AbortSignal.timeout 触发时抛的是 AbortError（name='AbortError'，无 code），
+    // 这里统一归成 ETIMEDOUT，让上层的"非 ENOENT 才重试"判据能正确落到超时上。
+    if (err?.name === 'AbortError' || err?.name === 'TimeoutError') return { ok: false, code: 'ETIMEDOUT' }
+    const code = err?.code
     return { ok: false, code: typeof code === 'string' && code.length > 0 ? code : 'UNKNOWN' }
   }
 }
@@ -66,7 +95,7 @@ export function readSubtitleTextWithReason(path: string): ReadResult {
  *
  *  需要知道**失败原因**时用 `readSubtitleTextWithReason`。 */
 export async function readSubtitleText(path: string): Promise<string | null> {
-  const r = readSubtitleTextWithReason(path)
+  const r = await readSubtitleTextWithReason(path)
   return r.ok ? r.text : null
 }
 
@@ -114,7 +143,7 @@ export type LoadSpansResult =
   | { kind: 'no-cues' }
 
 export async function loadSpansDetailed(path: string): Promise<LoadSpansResult> {
-  const r = readSubtitleTextWithReason(path)
+  const r = await readSubtitleTextWithReason(path)
   if (!r.ok) return { kind: 'unreadable', code: r.code }
   const cues = parseCues(r.text)
   if (cues.length === 0) return { kind: 'no-cues' }

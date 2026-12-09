@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as iconv from 'iconv-lite'
-import { parseCues, toSpans, readSubtitleText, hashSubtitleContent, loadSpans } from './subtitleSpans.js'
+import { parseCues, toSpans, readSubtitleText, hashSubtitleContent, loadSpans, readSubtitleTextWithReason, SUBTITLE_READ_TIMEOUT_MS } from './subtitleSpans.js'
 
 /**
  * 参考源侧与待检侧共用的读+解码+解析底座。
@@ -182,3 +182,19 @@ describe('subtitleSpans', () => {
     })
   })
 })
+
+  describe('G-20：读取必须是异步 + 超时（同步读会把事件循环冻死）', () => {
+    it('🔴 必须存在读超时（同步无超时读会把事件循环冻死，见 G-20 的论证）', () => {
+      // 超时**行为**不好在单测里复现：小文件在 abort 生效前就读完了，Windows 上也没法造 FIFO。
+      // 所以这里只断言机制在位（常量是正的），真正的超时路径靠生产验证：
+      //   FUSE 卡住时应当看到 [ETIMEDOUT] 而不是 ready 变 000。
+      expect(SUBTITLE_READ_TIMEOUT_MS).toBeGreaterThan(0)
+      expect(SUBTITLE_READ_TIMEOUT_MS).toBeLessThanOrEqual(60_000)
+    })
+
+    it('🔴 不存在的文件 ⇒ ENOENT（保留真错误码，不误报超时）', async () => {
+      const r = await readSubtitleTextWithReason('/nonexistent/x.srt')
+      expect(r.ok).toBe(false)
+      if (!r.ok) expect(r.code).toBe('ENOENT')
+    })
+  })
