@@ -17,6 +17,7 @@
 import {
   detectOffset as defaultDetectOffset,
   CONFIDENT_THRESHOLD,
+  SHIFT_CONFIDENT_THRESHOLD,
   BIN_MS,
   type SpeechSpan,
   type AlignDetectResult,
@@ -155,6 +156,16 @@ export async function verifySubtitleAlignment(
       detail: `${base}; aligned within ${SIGNIFICANT_OFFSET_MS}ms`,
       subtitleHash,
     }
+  }
+
+  // 分数够且偏移显著 → 还要过一道**更高的**门槛才能判 shifted（见 SHIFT_CONFIDENT_THRESHOLD）。
+  if (score < SHIFT_CONFIDENT_THRESHOLD) {
+    return unverifiable(
+      `${base}; shifted-ish (offset ${offsetMs}ms) but score ${score.toFixed(3)} < shift threshold` +
+      ` ${SHIFT_CONFIDENT_THRESHOLD} — 多半是参考源来自不同发布版本/剪辑（时间轴会漂移），不是本片的恒定偏移`,
+      subtitleHash,
+      reference.tier,
+    )
   }
 
   // 分数够且偏移显著 → shifted（红，可校正）。这是唯一带出 offsetMs 的一档，

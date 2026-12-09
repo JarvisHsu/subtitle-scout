@@ -6,7 +6,7 @@ import {
   verifyAndRecord,
   SIGNIFICANT_OFFSET_MS,
 } from './verifySubtitle.js'
-import { CONFIDENT_THRESHOLD, UNCONFIDENT_THRESHOLD, BIN_MS, type SpeechSpan } from './alignDetect.js'
+import { CONFIDENT_THRESHOLD, UNCONFIDENT_THRESHOLD, SHIFT_CONFIDENT_THRESHOLD, BIN_MS, type SpeechSpan } from './alignDetect.js'
 import type { ReferenceSource } from './referenceSource.js'
 import type { Cue } from '../files/subtitleInspect.js'
 
@@ -211,10 +211,29 @@ describe('verifySubtitleAlignment — 三值判读', () => {
       expect(r).toMatchObject({ verdict: 'shifted', offsetMs: 2000, score: 0.96, referenceTier: 'embedded' })
     })
 
-    it('恰好 CONFIDENT_THRESHOLD + 显著偏移 → shifted（阈值边界含入）', async () => {
-      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt',
+    it('🔴 G-11：恰好 CONFIDENT_THRESHOLD + 显著偏移 → **unverifiable**（不再判红）', async () => {
+      // 契约变更（2026-12-10）：判 shifted 会亮红芯片 + 给出一个**真的改写用户文件**的校正按钮，
+      // 而判 aligned / unverifiable 只是沉默。这个不对称要求 shifted 用更高的门槛。
+      // 实测依据：Loki S02E04（item 3917）score=0.7676 被判 shifted，但两份字幕按序号配对的
+      // 差值从 0 漂到 2900ms（只有 16.6% 落在中位数 ±200ms 内）——是不同发布版本的剪辑差异，
+      // 不是恒定平移，给用户的校正按钮根本修不好。
+      const r = await verifySubtitleAlignment('/v/mkv', '/s.srt',
         opts({ score: CONFIDENT_THRESHOLD, offsetMs: 5000 }))
+      expect(r.verdict).toBe('unverifiable')
+      expect(r.offsetMs).toBeNull()   // 不敢校正：偏移量不外带
+      expect(r.detail).toContain('shift threshold')
+    })
+
+    it('🔴 G-11：恰好 SHIFT_CONFIDENT_THRESHOLD + 显著偏移 → shifted（阈值边界含入）', async () => {
+      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt',
+        opts({ score: SHIFT_CONFIDENT_THRESHOLD, offsetMs: 5000 }))
       expect(r.verdict).toBe('shifted')
+      expect(r.offsetMs).toBe(5000)
+    })
+
+    it('🔴 G-11：真阳性形态（score 很高、恒定偏移）→ 仍然判 shifted', async () => {
+      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ score: 0.97, offsetMs: 1500 }))
+      expect(r).toMatchObject({ verdict: 'shifted', offsetMs: 1500 })
     })
 
     it('刚低于 CONFIDENT_THRESHOLD 一点点 → 落回 unverifiable（不敢报红）', async () => {
