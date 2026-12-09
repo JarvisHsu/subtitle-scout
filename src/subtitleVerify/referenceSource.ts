@@ -129,7 +129,10 @@ export interface FindReferenceSourceOpts {
   ) => Promise<string | null>
   readDir?: (dir: string) => Promise<string[]>
   /** 读 + 解码合成一步：调用方只关心"拿到可解析的文本"，编码探测是实现内部的事。
-   *  默认实现走 readFileSync + decodeToUtf8（字幕编码五花八门：GBK/BIG5/UTF-16，
+   *  默认实现是 `subtitleSpans.readSubtitleText`：**异步** + 20s 超时（G-20，2026-12-10）。
+ *  历史上它曾是同步的 `readFileSync`，那条注释留在本文档里会误导人——同步读 FUSE
+ *  没有超时，一个卡住的读会冻死整个事件循环（生产实测 ready 变 000 的根因）。
+ *  字幕编码五花八门：GBK/BIG5/UTF-16，
    *  朴素按 utf-8 读会把合法中文变成乱码，解析出 0 条 cue 而误判"无参考源"）。
    *  任何失败（不存在/无权限/解不出）返回 null，不抛。 */
   readSubtitleText?: (path: string) => Promise<string | null>
