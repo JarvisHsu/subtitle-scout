@@ -444,6 +444,13 @@ export interface DaemonV2Deps {
    */
   verifySkipEmbeddedTier?: () => boolean
 
+  /** G-6（2026-12-10）：校验巡检的**时间门**（毫秒）。省略 → VERIFY_SWEEP_EVERY_MS（15 分钟）。
+   *
+   *  为什么做成注入点：生产实测 225 个 covered 条目待校验，1h 闸要 11 小时才铺完，而单轮
+   *  20 条只花十几秒。铺量期希望能压到分钟级、稳态又能调回去，且不必改代码重编——
+   *  故由 cli 侧从 env `VERIFY_SWEEP_EVERY_MIN` 读，缺省/非法值一律回落到默认常量。 */
+  verifySweepEveryMs?: () => number | undefined
+
   /** R-F10：SSE 推送通道的事件出口。**只发"对用户有必要"的 4 类**——发布点清单与逐条判据
    *  The dashboard wiring lives in cli/watchWiring.ts.
    *
@@ -3773,6 +3780,8 @@ export class ScoutDaemonV2 {
       inFlight: this.verifySweepInFlight,
       lastAt: last,
       now,
+      // G-6：巡检间隔可覆盖（env VERIFY_SWEEP_EVERY_MIN）。缺省用 VERIFY_SWEEP_EVERY_MS(15min)。
+      everyMs: this.deps.verifySweepEveryMs?.(),
     })
     if (!due) return
 

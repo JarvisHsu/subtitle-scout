@@ -516,8 +516,13 @@ describe('verifySweep', () => {
       )
     })
 
-    it('巡检间隔远大于单次扫描预算（低频：不是热路径）', () => {
-      expect(VERIFY_SWEEP_EVERY_MS).toBeGreaterThan(VERIFY_SWEEP_BUDGET_MS * 5)
+    it('巡检间隔不小于单次扫描预算（跑满一轮前不会重开，叠加由 inFlight 兜底）', () => {
+      // G-6（2026-12-10）：原来是 `> BUDGET_MS * 5`（8min×5=40min），那条是按
+      // "间隔拉长没有成本"定的。生产实测推翻了这个前提：225 个 covered 条目待校验，
+      // 1h 闸要 11 小时，而单轮 20 条只花十几秒。真正的重叠保护是 maybeVerifySweep 的
+      // inFlight 守卫（跑着就不再踢），间隔只需不小于预算，不必留 5 倍。
+      // 保留"不小于预算"这一条：否则会出现一轮还没跑完、下一轮又被排上的排队假象。
+      expect(VERIFY_SWEEP_EVERY_MS).toBeGreaterThanOrEqual(VERIFY_SWEEP_BUDGET_MS)
     })
 
     // 这条锁住 2026-07-31 那次上调的**目的**：铺量速度。原配置（6h × 5 条）要 14 天才走完
