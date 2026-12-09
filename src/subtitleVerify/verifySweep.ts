@@ -126,6 +126,15 @@ export const VERIFY_SWEEP_EVERY_MS = 15 * 60_000
 export const CONSECUTIVE_FAILURE_ABORT = 3
 
 /**
+ * G-24：`ENOTCONN` 是「挂载已断开」的**直接证据**，命中即中止本轮，不看本轮有没有成功过。
+ *
+ * 为什么 G-17 的"零成功"前提不够：生产实测（2026-12-10 06:18）出现过 `检查 2 / 失败 18`（90%），
+ * 中途偶然成功一条就让"连续 3 条且零成功"失效，于是一整轮窗口仍被烧在已经断开的挂载上。
+ * ENOTCONN 本身就是链路没了的证据，不需要再靠"连续零成功"去推断。
+ */
+const ENOTCONN_RE = /ENOTCONN/
+
+/**
  * 单条目超时。超时按"这条检测失败"处理（记 log、继续下一条），不写库——
  * 超时意味着我们不知道结论，落一行假结论比不落更坏。
  *
@@ -445,6 +454,21 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
       // 没有这道闸时，sweep 会在挂载故障期间把整批条目挨个烧成 failed（虽然不落库，
       // 但白白耗掉本轮窗口，且日志被 13 行同样的噪音刷满）。连续 3 条失败就中止，
       // 给一条能看懂的原因，把窗口留给下次挂载恢复后。
+      if (ENOTCONN_RE.test(msg)) {
+        // G-24（2026-12-10）：**ENOTCONN 立即中止，不看本轮有没有成功过**。
+        // G-18 实测确认：`ENOTCONN` = "Transport endpoint is not connected" = 挂载已断，
+        // 一个 6 毫秒窗口里能连出 13 条同型失败。G-17 的"零成功"前提在这种情况下太严——
+        // 生产实测（06:18）出现过 `检查 2 / 失败 18`（90%），因为中途偶然成功一条就不中止，
+        // 于是一整轮窗口被烧在断开的挂载上。ENOTCONN 本身就是"链路没了"的直接证据，
+        // 不需要再靠"连续零成功"去推断。
+        deps.log(
+          `verify sweep: 遇到 ENOTCONN（挂载已断开）→ 立即中止本轮`
+          + `（已在 ${result.checked} 条成功 / ${result.failed} 条失败之后，`
+          + `剩余 ${candidates.length - index - 1} 条留给下一轮）`,
+        )
+        result.abortedByMediaChain = true
+        break
+      }
       if (result.checked === 0 && consecutiveFailures >= CONSECUTIVE_FAILURE_ABORT) {
         deps.log(
           `verify sweep: 连续 ${consecutiveFailures} 条失败且本轮尚未成功任何一条`

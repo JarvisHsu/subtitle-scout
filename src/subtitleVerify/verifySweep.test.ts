@@ -444,6 +444,22 @@ describe('verifySweep', () => {
       })
     })
 
+    it('🔴 G-24：遇到 ENOTCONN 立即中止 —— **即便本轮已经成功过几条**', async () => {
+      // 生产实测（06:18）`检查 2 / 失败 18`（90%）：中途偶然成功一条就让 G-17 的
+      // "连续 3 条且零成功"失效，整轮窗口仍被烧在已断开的挂载上。
+      for (let i = 1; i <= 6; i++) seedEpisode(`ep${i}`, 'covered')
+      let n = 0
+      const verify = vi.fn(async () => {
+        n++
+        if (n === 1) return { verdict: 'aligned' as const, offsetMs: null, score: 1, referenceTier: 'sibling', detail: 'x', subtitleHash: 'h' }
+        throw new Error('our subtitle unreadable [ENOTCONN] (retryable): /x')
+      })
+      const r = await runVerifySweep(makeDeps({ verify }))
+      expect(r.abortedByMediaChain).toBe(true)
+      expect(r.checked).toBe(1)
+      expect(verify).toHaveBeenCalledTimes(2)   // 第 1 条成功、第 2 条 ENOTCONN 后立刻停
+    })
+
     it('🔴 G-17：连续失败但中途成功过一条 ⇒ **不中止**（那是坏字幕，不是链路问题）', async () => {
       for (let i = 1; i <= 5; i++) seedEpisode(`ep${i}`, 'covered')
       let n = 0
