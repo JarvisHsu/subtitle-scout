@@ -778,3 +778,39 @@ describe('择优：cue 数最接近待检字幕（避开 SDH 轨）', () => {
     expect(candidateReads).toEqual([])                   // 自己没被当候选读过
   })
 })
+
+describe('G-40: 纯数字命名目录的集号兜底', () => {
+  const OUR5 = '/m/Show/Season 01/05.zh-Hans.ass'
+  const mk = (entries: string[], texts: Record<string, string>) => ({
+    probeEmbedded: async () => [] as any[],
+    extractEmbedded: async () => null,
+    readDir: async () => entries,
+    readSubtitleText: async (p: string) => {
+      // 用 endsWith 而不是 split('/')：测试跑在 Windows 上，路径分隔符是反斜杠
+      const hit = Object.keys(texts).find((n) => p.endsWith(n))
+      return hit === undefined ? null : texts[hit]
+    },
+  })
+
+  it('🔴 有同集字幕时只认同集，不拿 04/06 当参考', async () => {
+    // 生产实测：这种目录下 97 条灰区里有 85 条，参考源被选成了别集
+    const r = await findReferenceSource('/m/Show/Season 01/05.mp4', OUR5, mk(
+      ['04.zh-Hans.ass', '05.zh-Hans.ass', '05.eng.srt', '06.zh-Hans.ass'],
+      { '05.eng.srt': SRT_20, '04.zh-Hans.ass': ASS_30, '06.zh-Hans.ass': ASS_30 },
+    ))
+    expect(r).not.toBeNull()
+    expect(r!.tier).toBe('sibling')
+    // 选中的必须是同集那份（20 条），不是 04/06 的 30 条
+    expect(r!.spans).toHaveLength(20)
+  })
+
+  it('🔴 没有任何同集候选时**回退**（不许把候选清零）', async () => {
+    const r = await findReferenceSource('/m/Show/Season 01/05.mp4', OUR5, mk(
+      ['04.zh-Hans.ass', '06.zh-Hans.ass'],
+      { '04.zh-Hans.ass': SRT_20 },
+    ))
+    expect(r).not.toBeNull()
+    expect(r!.tier).toBe('sibling')
+    expect(r!.spans).toHaveLength(20)
+  })
+})

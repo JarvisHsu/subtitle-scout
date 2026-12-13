@@ -327,6 +327,21 @@ function episodeCodeOf(name: string): string | null {
   return `s${Number(m[1])}e${Number(m[2])}`
 }
 
+/**
+ * G-40：**纯数字命名**的集号（`05.zh-Hans.ass` / `05.srt` → 5）。
+ *
+ * 只认"数字 + 可选语言标签 + 扩展名"这一种形态，宁窄不宽：
+ * - `05.zh-Hans.ass` → 5 ✓
+ * - `05.srt`         → 5 ✓
+ * - `24.S01E01.mkv`  → null（尾巴不是单一语言标签，避免把剧名 "24" 误当集号）
+ * - `1917.2019.mkv`  → null（同上）
+ * - `2026.12.12.第10期上.mkv` → null（点太多）
+ */
+function bareEpisodeNoOf(name: string): number | null {
+  const m = /^0*(\d{1,3})\.(?:[a-z]{2,3}(?:-[a-z]{2,4})?\.)?[a-z0-9]{2,4}$/i.exec(name)
+  return m === null ? null : Number(m[1])
+}
+
 /** ② 同目录其他字幕文件。返回命中的候选，或 null。 */
 async function trySibling(
   ourSubtitlePath: string,
@@ -361,7 +376,7 @@ async function trySibling(
     (SIBLING_SUBTITLE_EXTS as readonly string[]).includes(extname(name).toLowerCase())
 
   let rejectedByEpisode = 0
-  const candidatePaths = entries
+  let candidatePaths = entries
     .filter(extOk)
     .filter((name) => {
       if (ourEpisodeCode === null) return true
@@ -371,6 +386,31 @@ async function trySibling(
     })
     .map((name) => join(dir, name))
     .filter((path) => resolve(path) !== ourResolved)
+
+  // G-40（2026-12-13）：集号闸失效时，用**纯数字命名**再兜一层。
+  //
+  // 生产实测：某剧整季平铺，字幕/视频都叫 `01.zh-Hans.ass` / `05.mp4` 这种**纯数字**，
+  // `episodeCodeOf` 解析不出 SxxExx ⇒ ourEpisodeCode===null ⇒ 集号闸整体失效
+  // ⇒ 候选里混进别集的字幕，逐字节比对上必然低分。
+  // 结果：97 条灰区记录里 **85 条**都落在这种目录（Season 01: 50、Season 02: 35），
+  // detail 里能看到参考源是 `05.zh-Hans.ass` 而待检文件是别的集。
+  //
+  // 兜底规则（保守，且有回退）：
+  //  · 只在我们自己的文件名是"纯数字+语言/扩展名"形态时启用；
+  //  · 只保留**数字相同**的候选；
+  //  · **若过滤后一个不剩，就放弃本规则回退到原候选集** —— 宁可多试几个，也不能把候选清零。
+  // 正则刻意很窄：`05.zh-Hans.ass` / `05.srt` 命中；`24.S01E01.mkv`、`1917.2019.mkv` 不命中
+  // （它们的尾巴不是单一的语言标签/扩展名）。
+  if (ourEpisodeCode === null) {
+    const ourBare = bareEpisodeNoOf(basename(ourResolved))
+    if (ourBare !== null) {
+      const same = candidatePaths.filter((p) => bareEpisodeNoOf(basename(p)) === ourBare)
+      if (same.length > 0 && same.length < candidatePaths.length) {
+        rejectedByEpisode += candidatePaths.length - same.length
+        candidatePaths = same
+      }
+    }
+  }
 
   if (candidatePaths.length === 0) {
     const why = rejectedByEpisode > 0
