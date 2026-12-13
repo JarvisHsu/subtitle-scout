@@ -181,8 +181,19 @@ export async function verifySubtitleAlignment(
   // 校正按钮。它和"分数极低"对用户是同一件事——我们没能验证——所以合并成同一档，
   // 用 detail 区分供排障。帧率不匹配也自然落在这里（时间轴线性拉伸，任何单一位移都对不齐、
   // 分数必低），不为它单开一档。
+  // G-39（2026-12-13）：detail 里带上**实际分数**。
+  //
+  // `unverifiable()` 会把 score 置 null（"灰区里那个数是噪声，不外带"），
+  // 于是排障时只能看到 "score below confident threshold"，**看不出是 0.74 还是 0.2**。
+  // 生产实测 97 条灰区记录全都无法复核；而目标要求"判定阈值与证据要能复核"。
+  // 分数写进 detail 字符串（不是恢复 score 字段）：既保留"不外带 score 字段"的原设计，
+  // 又让证据可查。
   if (score < CONFIDENT_THRESHOLD) {
-    return unverifiable(`${base}; score below confident threshold`, subtitleHash, reference.tier)
+    return unverifiable(
+      `${base}; score below confident threshold (score=${score.toFixed(3)}, need >=${CONFIDENT_THRESHOLD})`,
+      subtitleHash,
+      reference.tier,
+    )
   }
 
   // 分数够但偏移不显著 → aligned（绿、沉默）。见 SIGNIFICANT_OFFSET_MS：

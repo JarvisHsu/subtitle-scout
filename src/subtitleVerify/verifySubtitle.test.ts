@@ -440,3 +440,11 @@ describe('verifyAndRecord — 检测并落库', () => {
     expect(injectableKeys).toEqual(['findReference', 'loadOurSpans', 'detect', 'hashSubtitle'])
   })
 })
+
+describe('G-39: 灰区 unverifiable 的 detail 必须带实际分数（证据可复核）', () => {
+  it('score 略低于阈值 → detail 里能看到具体数值', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ score: 0.712, offsetMs: 5000 }))
+    expect(r.verdict).toBe('unverifiable')
+    expect(r.detail).toContain('score=0.712')
+  })
+})
