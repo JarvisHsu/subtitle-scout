@@ -572,6 +572,31 @@ export class ScoutDaemonV2 {
    *  `runInspectionInner` 读一次即清；`already_running` 时不置位（见置位处的论证）。 */
   private skipScanForNextInspect = false
 
+  /** G-37（2026-12-13）：**巡检进行中收到「扫描发现新文件」时，排队一轮**，而不是丢弃。
+   *
+   *  ── 为什么必须加这个标志（有生产证据，不是推测）────────────────────────────
+   *  2026-12-12 两个真实样本的端到端时延分别是 **42.6 分钟**与 **44.1 分钟**，
+   *  而「找字幕 → 装盘」只用了 **1 分钟**。分阶段归因：
+   *  ```
+   *  Thunderbolts   发现 13:36:31 → 识别 14:19:13（空转 43min）→ 装盘 14:20:38
+   *  Mosquito Bowl  发现 07:22:41 → 字幕 08:04:18（空转 42min）→ 装盘 08:05:17
+   *  ```
+   *  日志里对应的那一行是：
+   *  `scan: 新文件 1 行 → 立即请求巡检（距上次 360min，already_running）`
+   *  —— `requestInspect()` 在 `inspecting` 时**返回 already_running 且不排队**，
+   *  于是这次「新文件」请求被直接丢弃，那个文件只能等下一轮自然巡检（闸 360min）。
+   *
+   *  ── 为什么不改 requestInspect 本身 ────────────────────────────────────────
+   *  `already_running` 不排队是**刻意的**：HTTP 端点暴露"用户点一下按钮就烧一轮 LLM"，
+   *  猴子动作能连点出好几轮（见 requestInspect 与 requestScan 的排比论证）。
+   *  那条防线针对的是**人的重复请求**；而"扫描发现新文件"是机器产生的一次性事实，
+   *  且它自己已经有 `AUTO_INSPECT_MIN_GAP_MS` 节流。两者不该共用同一个丢弃策略。
+   *
+   *  ── 为什么是布尔而不是计数器 ─────────────────────────────────────────────
+   *  一轮巡检会处理当时库里的**全部**新文件；排队两轮与排队一轮的结果相同，
+   *  连点多次也只该换来一轮。与 `inspectRequested` / `scanRequested` 同型的幂等保证。 */
+  private inspectAfterRunRequested = false
+
   /** 本进程此刻是否在 `runInspection` 里（含 inspectOnce / 自然巡检 / 手动点火）。
    *  requestInspect 靠它返回 already_running，而不是再排队第二轮。 */
   private inspecting = false
@@ -1092,6 +1117,16 @@ export class ScoutDaemonV2 {
             this.inspectRetryAfter = 0
             this.deps.log('巡检完成，歇着等明天')
             this.emit({ type: 'activity', message: '巡检完成，歇着等明天', data: { inspectRound: 'end' } })
+            // G-37：巡检进行中收到过"扫描发现新文件"的请求 → 立刻再跑一轮，
+            // 不等 360min 自然闸。排队一轮足矣（这一轮会处理当时库里的全部新文件）。
+            if (this.inspectAfterRunRequested) {
+              this.inspectAfterRunRequested = false
+              this.inspectRequested = true
+              // 扫描刚刚发生过（新文件就是扫描发现的结果），这一轮不必再全库走一遍 FUSE。
+              this.skipScanForNextInspect = true
+              this.deps.log('巡检进行中收到的新文件请求：已排队，立刻再跑一轮（跳过本轮扫描）')
+              this.wakeIdle?.()
+            }
           } catch (e) {
             const backoff = this.deps.inspectFailureBackoffMs ?? INSPECT_FAILURE_BACKOFF_MS
             this.inspectRetryAfter = now + backoff
@@ -2661,6 +2696,13 @@ export class ScoutDaemonV2 {
         const sinceMs = Date.now() - (typeof last === 'number' ? last : 0)
         if (sinceMs >= AUTO_INSPECT_MIN_GAP_MS) {
           const outcome = this.requestInspect()
+          // G-37：巡检进行中时**排队一轮**，而不是丢弃。
+          // 不改 requestInspect 本身（它的 already_running 不排队是防"用户连点烧 LLM"的刻意设计）；
+          // 只在"扫描发现新文件"这条机器产生的路径上补一个待跑标志。
+          if (outcome === 'already_running') {
+            this.inspectAfterRunRequested = true
+            this.deps.log('scan: 巡检进行中 → 已排队一轮（本轮巡检结束后立刻再跑，不等 360min 闸）')
+          }
           this.deps.log(
             `scan: 新文件 ${upserted} 行 → 立即请求巡检（距上次 ${Math.round(sinceMs / 60_000)}min，${outcome}）`,
           )

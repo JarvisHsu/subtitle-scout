@@ -7271,7 +7271,52 @@ describe('ScoutDaemonV2.requestInspect · 手动点火', () => {
     db.close()
   })
 
-  it('🔴 巡检进行中再 requestInspect() → already_running', async () => {
+  it('🔴 G-37：巡检进行中扫描发现新文件 → 排队一轮（不丢弃，不等 360min 闸）', async () => {
+    // 生产证据：2026-12-12 Thunderbolts 发现→识别空转 43min、Mosquito Bowl 42min，
+    // 日志里对应 `already_running` —— 新文件请求被丢弃，只能等下一轮自然巡检。
+    const db = openDb(':memory:')
+    const now = 1_000_000_000_000
+    // 种子：一个已有作品+文件（needs_subtitle=1），让第一轮巡检能进到 subtitleWorker
+    db.prepare(`INSERT INTO works (id, title, media_type, created_at, updated_at) VALUES (?,?,?,?,?)`)
+      .run('tmdb:g37', 'G37 Show', 'tv', now, now)
+    db.prepare(`INSERT INTO files (path, dir, filename, size, mtime, work_dir, work_id, needs_subtitle, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(VIDEO, '/media/C', 'E01.mkv', BIG, 1000, '/media/C', 'tmdb:g37', 1, now)
+    // 扫描时额外看见一个**库里没有**的文件 → upserted=1 → 走 R11 抢跑那条路
+    const NEW_FILE = '/media/C/E02.mkv'
+    const logs: string[] = []
+    let release!: () => void
+    const hanging = new Promise<void>((r) => { release = r })
+    let daemon!: ScoutDaemonV2
+    const subtitleWorker = vi.fn(async () => {
+      if (subtitleWorker.mock.calls.length === 1) await hanging
+      return { installed: [], no_safe_match: [], retry_later: [], hardsub_assumed: [] }
+    })
+    daemon = new ScoutDaemonV2(mkDeps(db, {
+      ...backoffMedia(subtitleWorker),
+      now: () => now,
+      listVideoFiles: () => [VIDEO, NEW_FILE],
+      log: (m: string) => { logs.push(m) },
+    }))
+
+    const ctrl = new AbortController()
+    const p = daemon.run(ctrl.signal)
+    // 等第一轮巡检真的进到 subtitleWorker（此时 inspecting=true）
+    await vi.waitFor(() => { expect(subtitleWorker).toHaveBeenCalled() }, { timeout: 5000 })
+
+    // 巡检进行中再来一次扫描，且扫到了库里没有的新文件
+    await (daemon as any).scanOnce(ctrl.signal)
+    await vi.waitFor(() => {
+      expect(logs.some((m) => m.includes('已排队一轮'))).toBe(true)
+    }, { timeout: 5000 })
+
+    release()
+    ctrl.abort()
+    await p
+    db.close()
+  })
+
+  it('🔴 G-37：巡检进行中再 requestInspect() → already_running', async () => {
     const db = openDb(':memory:')
     const now = 1_000_000_000_000
     db.prepare(`INSERT INTO works (id, title, media_type, created_at, updated_at) VALUES (?,?,?,?,?)`)
