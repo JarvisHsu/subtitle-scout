@@ -814,3 +814,34 @@ describe('G-40: 纯数字命名目录的集号兜底', () => {
     expect(r!.spans).toHaveLength(20)
   })
 })
+
+describe('G-41: 中文集名 第N集 的集号闸', () => {
+  const OURS_CN = '/m/Show/Season 01/第3集 错误的界限.zh-Hans.srt'
+  const mk = (entries: string[], texts: Record<string, string>) => ({
+    probeEmbedded: async () => [] as any[],
+    extractEmbedded: async () => null,
+    readDir: async () => entries,
+    readSubtitleText: async (p: string) => {
+      const hit = Object.keys(texts).find((n) => p.endsWith(n))
+      return hit === undefined ? null : texts[hit]
+    },
+  })
+
+  it('🔴 同集优先：不拿 第2集 当 第3集 的参考', async () => {
+    const r = await findReferenceSource('/m/Show/Season 01/第3集 错误的界限.mp4', OURS_CN, mk(
+      // 同集候选必须是**另一个文件**（同名文件会被当成"自己"排除）
+      ['第2集 人间地狱.zh-Hans.srt', '第3集 错误的界限.eng.srt'],
+      { '第2集 人间地狱.zh-Hans.srt': ASS_30, '第3集 错误的界限.eng.srt': SRT_20 },
+    ))
+    expect(r).not.toBeNull()
+    expect(r!.spans).toHaveLength(20)
+  })
+
+  it('🔴 只有别集时 → 无参考源（宁可无法验证，也不拿错集）', async () => {
+    const r = await findReferenceSource('/m/Show/Season 01/第3集 错误的界限.mp4', OURS_CN, mk(
+      ['第2集 人间地狱.zh-Hans.srt', '第4集 出神.zh-Hans.srt'],
+      { '第2集 人间地狱.zh-Hans.srt': SRT_20, '第4集 出神.zh-Hans.srt': ASS_30 },
+    ))
+    expect(r).toBeNull()
+  })
+})

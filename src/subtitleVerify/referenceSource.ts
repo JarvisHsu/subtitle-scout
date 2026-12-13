@@ -321,10 +321,27 @@ async function tryEmbedded(
  * 发布组编号），误判会把同一集的字幕排除掉，比放过别集更糟。
  */
 function episodeCodeOf(name: string): string | null {
+
   const m = /(?<![0-9])s(\d{1,3})[\s._-]*e(\d{1,4})(?![0-9])/i.exec(name)
     ?? /(?<![0-9])(\d{1,2})x(\d{1,3})(?![0-9])/i.exec(name)
   if (m === null) return null
   return `s${Number(m[1])}e${Number(m[2])}`
+}
+
+/**
+ * G-41：**中文集名** `第N集` / `第N话` / `第N話` 的集号。
+ *
+ * 为什么不加进 `core/episode.ts` 的 matchesEpisodeCode：那里**刻意**不支持中文"第N集"，
+ * 文档写明理由是"分季语义不明确（第5集可能是第几季的第5集）"。
+ * 那条理由针对的是**跨季候选池**；而 ② 同目录层的两个文件本来就同季，季节歧义不存在。
+ * 所以按目录内规则单独处理，不去动共享口径。
+ *
+ * 生产实测（2026-12-13 22:59）：97 条灰区里 85 条是这种命名
+ * （`第2集 人间地狱.zh-Hans.srt` 被当成别的集的参考），低分因此产生。
+ */
+function cnEpisodeOf(name: string): number | null {
+  const m = /第\s*0*(\d{1,4})\s*[集话話]/.exec(name)
+  return m === null ? null : Number(m[1])
 }
 
 /**
@@ -387,8 +404,29 @@ async function trySibling(
     .map((name) => join(dir, name))
     .filter((path) => resolve(path) !== ourResolved)
 
+  // G-41（2026-12-13）：**中文集名目录**的集号闸。
+  //
+  // 位置在 G-40 之前：中文"第N集"是**显式**集号，比裸数字强，优先按它过滤。
+  // 与 G-40 的关键差别：**过滤到空时不回退** —— 宁可判"无参考源"，
+  // 也不能拿别集的字幕当参考（那会产出一个看似有据、实则错误的分数）。
+  // 这与 core/episode.ts 收窄记法时记录的同一条教训一致：认领错集的代价远大于漏检。
+  {
+    const ourCn = cnEpisodeOf(basename(ourResolved))
+    if (ourCn !== null) {
+      const sameCn = candidatePaths.filter((p2) => cnEpisodeOf(basename(p2)) === ourCn)
+      if (sameCn.length === 0) {
+        return { hit: null, note: `no sibling subtitle for the same episode (第${ourCn}集, CN naming)` }
+      }
+      rejectedByEpisode += candidatePaths.length - sameCn.length
+      candidatePaths = sameCn
+    }
+  }
+
   // G-40（2026-12-13）：集号闸失效时，用**纯数字命名**再兜一层。
   //
+  // ⚠️ 归因更正（22:59 重检抽样）：97 条灰区里真正是"纯数字命名"的只是少数；
+  //    那 85 条是 `第2集 人间地狱.zh-Hans.srt` 这种**中文集名**，由 G-41 单独处理。
+  //    本规则仍然有效（形如 `05.zh-Hans.ass` 的目录确实存在），只是不是那 85 条的原因。
   // 生产实测：某剧整季平铺，字幕/视频都叫 `01.zh-Hans.ass` / `05.mp4` 这种**纯数字**，
   // `episodeCodeOf` 解析不出 SxxExx ⇒ ourEpisodeCode===null ⇒ 集号闸整体失效
   // ⇒ 候选里混进别集的字幕，逐字节比对上必然低分。
