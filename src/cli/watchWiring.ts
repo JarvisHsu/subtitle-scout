@@ -159,11 +159,22 @@ export function buildDaemonV2Deps(args: WatchWiringArgs): DaemonV2Deps {
       const minutes = Number(raw)
       return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : undefined
     },
+    // G-38：根目录深探测间隔（分钟）。缺省/非法/≤0 → undefined，由 daemon 回落 30 分钟。
+    // 与上一行同型：不在这一层编默认值，避免两处默认不一致。
+    rootProbeDeepEveryMs: () => {
+      const raw = process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV]
+      if (raw === undefined || raw.trim() === '') return undefined
+      const minutes = Number(raw)
+      return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : undefined
+    },
   }
 }
 
 /** 字幕时间轴校验总开关的 env 名。默认关闭，需显式置 1/true/on/yes。 */
 export const VERIFY_SWEEP_ENABLED_ENV = 'VERIFY_SWEEP_ENABLED'
+
+/** G-38：根目录深探测间隔的 env 名（分钟）。不设 = 默认 30；调小可缩短「落盘→发现」延迟，代价是更频繁的深探测。 */
+export const ROOT_PROBE_DEEP_EVERY_MIN_ENV = 'ROOT_PROBE_DEEP_EVERY_MIN'
 
 /** 校验巡检时间门的 env 名（分钟）。不设 = 默认 15 分钟；铺量期可调小，如 5。 */
 export const VERIFY_SWEEP_EVERY_MIN_ENV = 'VERIFY_SWEEP_EVERY_MIN'

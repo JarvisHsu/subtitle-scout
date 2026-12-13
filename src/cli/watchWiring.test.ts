@@ -12,7 +12,7 @@
 // 它本身已于第 7 步 B 组随 src/v2/daemon.ts 删除——详见那条用例自己的注释）。
 import { describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_SWEEP_EVERY_MIN_ENV } from './watchWiring.js'
+import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_SWEEP_EVERY_MIN_ENV, ROOT_PROBE_DEEP_EVERY_MIN_ENV } from './watchWiring.js'
 // 翻译工作台 jobId 的唯一构造入口（GC 炸弹修复）：不在测试里复述目录名格式，理由同 subtitleJobId。
 import { translateJobId } from '../v2/ownIds.js'
 import { openDb } from '../v2/db.js'
@@ -440,5 +440,21 @@ describe('S-11 字幕时间轴校验开关（envFlag + 默认关闭）', () => {
     expect(deps.verifySweepEnabled?.()).toBe(true)
     expect(deps.verifySkipEmbeddedTier?.()).toBe(true)
     vi.unstubAllEnvs()
+  })
+})
+
+describe('G-38: ROOT_PROBE_DEEP_EVERY_MIN 解析', () => {
+  const mk = () => buildDaemonV2Deps(mkArgs().args as any)
+  it('不设 / 空 / 非法 / ≤0 → undefined（由 daemon 回落 30 分钟）', () => {
+    for (const v of [undefined, '', '  ', 'abc', '0', '-5']) {
+      if (v === undefined) delete process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV]
+      else process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV] = v
+      expect((mk() as any).rootProbeDeepEveryMs()).toBeUndefined()
+    }
+  })
+  it('合法分钟数 → 毫秒', () => {
+    process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV] = '10'
+    expect((mk() as any).rootProbeDeepEveryMs()).toBe(600_000)
+    delete process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV]
   })
 })

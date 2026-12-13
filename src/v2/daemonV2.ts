@@ -313,6 +313,14 @@ export interface DaemonV2Deps {
    *  永远是 NULL）。生产实测（2026-12-10 03:05/03:09）容器正是在启动回填期间反复 ready=000、
    *  mount namespace 被搞坏。有预算才有界：超预算的行不探不写、保持 NULL，下次启动继续。 */
   backfillBudgetMs?: number
+
+  /** G-38（2026-12-13）：根目录**深探测**间隔（毫秒）。默认 30 分钟。
+   *
+   *  为什么可配：生产实测"落盘→扫描发现"独占 19~28 分钟（深探测 ≤3 层、间隔 30 分钟），
+   *  这一项就能顶满 30 分钟 SLA 预算。但深探测很贵（冷缓存 102s / 107 个目录），
+   *  所以先在**生产中量**，量出来再调值——而不是改常量重新构建。
+   *  注入点在 watchWiring，env 名 ROOT_PROBE_DEEP_EVERY_MIN。 */
+  rootProbeDeepEveryMs?: () => number | undefined
   /** R24：字幕存在性探针。测试用注入点——测试要能数 stat 调用次数才能守住"未到点的文件
    *  一次 stat 都不许发"这条性能红线（115 FUSE 上全量复核是几万文件 × 60 次 stat）。 */
   fileExists?: (path: string) => boolean
@@ -1064,7 +1072,18 @@ export class ScoutDaemonV2 {
           //   生产实测：夸克 FUSE 上一次 readdir 抖动到数秒，深探测 107 个目录跑出
           //   `库变更探测基线用时 368s`，整整 6 分钟主循环被占死 —— dashboard curl 返回 000、
           //   日志一行不打，界面上看起来像服务挂了。改异步 + 并发后不再阻塞事件循环。
-          const deep = Date.now() - this.rootProbeDeepAt > 30 * 60 * 1000
+          // G-38（2026-12-13）：深探测间隔改成**可配**（默认仍 30 分钟）。
+          //
+          // 为什么：生产实测（2026-12-12）两个超 SLA 样本里，"落盘 → 扫描发现"独占
+          // **19 分钟（Mosquito Bowl）与 28 分钟（Thunderbolts）** —— 新文件落在已存在的
+          // 子目录里，浅探测（只看根一级）看不见，只能等深探测（≤3 层）。
+          // 深探测间隔 30 分钟 ⇒ 发现延迟最坏就是 30 分钟，加上 G-37 修好后的 ~1 分钟流水线，
+          // 已经顶满 SLA 预算、没有任何余量。
+          //
+          // 但深探测很贵（代码下方注释记着冷缓存 102s / 107 个目录），不能拍脑袋调短。
+          // 所以做成注入点：先在**生产中量**，量出来再定值，而不是改常量重新构建。
+          const deepEveryMs = this.deps.rootProbeDeepEveryMs?.() ?? 30 * 60 * 1000
+          const deep = Date.now() - this.rootProbeDeepAt > deepEveryMs
           const changed = await this.probeRootsChangedAsync(0)
           if (deep) {
             this.rootProbeDeepAt = Date.now()
