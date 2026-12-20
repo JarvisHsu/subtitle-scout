@@ -205,6 +205,20 @@ describe('verifySweep', () => {
       expect(got[0]!.subtitlePath).toMatch(/\.zh-Hans\.srt$/)
     })
 
+    it('#4：新装字幕优先——按 covered_at 倒序（NULL 排最后，同刻按 id）', () => {
+      const oldId = seedFile('/m/old.mkv', 'covered', '["zh-Hans"]')
+      db.prepare('UPDATE files SET covered_at = ? WHERE id = ?').run(1000, oldId)
+      const midId = seedFile('/m/mid.mkv', 'covered', '["zh-Hans"]')
+      db.prepare('UPDATE files SET covered_at = ? WHERE id = ?').run(5000, midId)
+      const newId = seedFile('/m/new.mkv', 'covered', '["zh-Hans"]')
+      db.prepare('UPDATE files SET covered_at = ? WHERE id = ?').run(9000, newId)
+      const nullA = seedFile('/m/n1.mkv', 'covered', '["zh-Hans"]')
+      const nullB = seedFile('/m/n2.mkv', 'covered', '["zh-Hans"]')
+      expect(nullA).toBeLessThan(nullB)
+      const got = selectVerifyCandidatesFromFiles(db, 10, resolveSidecar)
+      expect(got.map((c) => c.videoPath)).toEqual(['/m/new.mkv', '/m/mid.mkv', '/m/old.mkv', '/m/n1.mkv', '/m/n2.mkv'])
+    })
+
     it('只选 covered：unsolvable / NULL 不选', () => {
       seedFile('/m/ok.mkv', 'covered', '["zh-Hans"]')
       seedFile('/m/no.mkv', 'unsolvable', '["zh-Hans"]')
