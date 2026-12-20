@@ -1,148 +1,74 @@
-# Contributing to Subtitle Scout
+# 贡献指南
 
-[English](./CONTRIBUTING.en.md) · [中文](#contributing-to-subtitle-scout)
+[English](./CONTRIBUTING.en.md)
 
-感谢考虑为 Subtitle Scout 做贡献。
+本仓库是 [fancydirty/subtitle-scout](https://github.com/fancydirty/subtitle-scout) 的个人维护衍生版（AGPL-3.0）。上游自 2026-09 起基本停更，这里的取舍以**本仓库的部署场景**为准。**issue 与 PR 请提到本仓库**，不要打扰原作者。
 
-## Code of Conduct
+## 一、流程：issue → 分支 → PR → CI 绿 → 合并
 
-遵循常识：尊重、建设性、专业。我们希望为所有贡献者创造一个友好和包容的环境。
-
-## How to Contribute
-
-### Reporting Bugs
-
-在提交 bug 前：
-- 搜索现有 [issues](https://github.com/fancydirty/subtitle-scout/issues) 避免重复报告
-- 确认是 bug 而非使用问题
-
-提交 bug 时请提供：
-- **操作系统**：macOS / Linux / Windows + 版本
-- **Docker 版本**：`docker --version` 输出
-- **复现步骤**：具体的操作流程
-- **日志信息**：相关的错误日志或堆栈追踪
-- **预期行为 vs 实际行为**
-
-### Suggesting Features
-
-新功能建议前：
-- 先开 issue 讨论，避免做无用功
-- 清楚说明 **use case**：为什么需要这个功能？解决什么问题？
-- 考虑是否适合所有用户，而非特定场景
-
-我们更倾向接受：
-- 提升核心功能体验的改进
-- 广泛适用的字幕源支持
-- 性能和稳定性优化
-
-### Pull Requests
-
-**提交 PR 前的流程：**
-
-1. **Fork 仓库** 并 clone 到本地
-   ```bash
-   git clone https://github.com/fancydirty/subtitle-scout.git
-   cd subtitle-scout
-   ```
-
-2. **创建功能分支**
-   ```bash
-   git checkout -b feature/your-feature-name
-   ```
-
-3. **遵循代码风格**
-   - TypeScript strict mode
-   - 跟随现有代码的组织方式
-   - 使用有意义的变量和函数名
-
-4. **为新功能编写测试**
-   - 单元测试覆盖核心逻辑
-   - 集成测试验证端到端流程
-
-5. **运行测试**
-   ```bash
-   npm test
-   ```
-
-6. **清晰的 commit message**
-   ```
-   feat: add support for OpenSubtitles API v2
-   fix: handle empty search results gracefully
-   docs: update README with new provider setup
-   ```
-
-7. **提交 PR**
-   - 在描述中说明：做了什么、为什么、如何测试
-   - 关联相关 issue（如 `Closes #123`）
-
-## Development Setup
+**不直接向 `main` 推送。** 所有改动先开 issue（背景 / 期望 / 验收标准），再从 `main` 拉一条分支，提 PR，CI 全绿后合并。
 
 ```bash
-# Clone your fork
-git clone https://github.com/fancydirty/subtitle-scout.git
-cd subtitle-scout
-
-# Install dependencies
-npm install
-
-# 类型检查
-npm run check
-
-# 后端测试
-npm test
-
-# 前端测试（web/ 是独立包）
-npm test --prefix web
+git checkout main
+git pull --ff-only origin main
+git checkout -b fix/subtitle-read-timeout
+# …改代码 → 自测 → 提交 → 推送…
+git push -u origin fix/subtitle-read-timeout
 ```
 
-本地跑完整链路（不需要 NAS 或真实媒体库）见 README 的 Local development 一节：
-`scripts/gen-mock-library.sh` + `docker compose -f docker-compose.local.yml up -d --build`。
+- 分支命名：`feat/xxx`、`fix/xxx`、`docs/xxx`、`chore/xxx`、`refactor/xxx`；`xxx` 用短横线连接的英文短语。
+- PR 描述里写 `Closes #N` 关联 issue；合并后删除远端分支。
+- `main` 是稳定线；`dev` 如存在只作为临时集成分支，最终都落到 `main` 的 PR。
 
-### 项目结构
+## 二、提交信息
+
+沿用仓库现有风格：**中文 + 前缀**，一次提交只做一件事。
 
 ```
-subtitle-scout/
-├── src/          # daemon、adapters、CLI、dashboard API
-├── web/          # dashboard 前端（独立 npm 包）
-├── docs/         # 对外文档（凭据指引、架构说明）
-└── CONTRIBUTING.md
+fix(G-43): 修掉 needsRecheck 冷却窗误伤撤销的问题
+feat(web): 覆盖格显示「这个文件正在做什么」
+docs(readme): 换成自己的仓库身份
 ```
 
-## Code Style
+前缀用 `fix` / `feat` / `docs` / `chore` / `perf` / `test` / `refactor`；括号内写范围或编号（`web` / `daemon` / `verify` / `G-xx` 等）。
 
-- **TypeScript strict mode**：确保类型安全，提交前跑 `npm run check`
-- **跟随周边代码风格**：仓库没有 Prettier / ESLint 配置，也没有 format 脚本——照你改动附近的既有写法来
-- **测试覆盖**：新功能必须包含测试
+## 三、合并前必须全绿
 
-## Testing Guidelines
+后端与前端各自一套（与 `.github/workflows/test.yml` 完全一致）：
 
-- 测试文件与被测源码同目录，命名 `*.test.ts`（例：`src/adapters/fetchLib.ts` 旁边是 `src/adapters/fetchLib.test.ts`）；仓库没有独立的 `tests/` 目录
-- 后端 `npm test`，前端 `npm test --prefix web`——改哪个包就跑哪个，两边都碰就都跑
-- 使用描述性的测试名称：
-  ```typescript
-  describe('SubtitleProvider', () => {
-    it('should return empty array when no subtitles found', () => {
-      // test implementation
-    });
-  });
-  ```
+```bash
+npm ci
+npm ci --prefix web
+npx tsc --noEmit
+npx vitest run
+cd web && npx tsc --noEmit && npx vitest run
+```
 
-## Documentation
+- 改了哪个包就跑哪边；两边都碰就都跑。**以 Linux CI 的结果为准。**
+- 在 Windows 本地跑全量测试时，有一批用例把 `/media/...` 这类 POSIX 路径交给 `path.resolve`，会被解析成 `D:\media\...` 而失败——属于平台差异，不是回归。本地可只跑你改到的测试文件。
+- 用例数只增不减；确实要删，在 PR 里说明原因。
 
-如果你的 PR 引入了：
-- 新的用户可见行为：更新 `README.md`（中英两段都要改）
-- 凭据流程变更：同时更新 `docs/GET_CREDENTIALS.md` 与 `docs/GET_CREDENTIALS.en.md`
-- 新配置项 / API 变更：更新相关文档与 README 的环境变量表
+## 四、PR 要求
 
-双语文档不要只改一边——中英不一致本身就是 bug。
+1. **改了什么**：一句话交代动机，再列改动点。
+2. **怎么验证的**：贴命令与结果（哪几套测试、是否额外冒烟）。
+3. **是否影响数据 / 部署**：有没有改数据库 schema、环境变量、compose 镜像或挂载。
 
-## Questions?
+## 五、文档
 
-有疑问随时开 issue 或在现有讨论中提问。
+- 新的用户可见行为：`README.md` 的中英两段都要改。
+- 凭据流程变更：`docs/GET_CREDENTIALS.md` 与 `docs/GET_CREDENTIALS.en.md` 同步改。
+- 新配置项：写进 README 的环境变量表与 `.env.example`。
+
+## 六、代码风格
+
+- TypeScript strict mode；提交前跑 `npx tsc --noEmit`。
+- 仓库没有 Prettier / ESLint / format 脚本——照改动附近的既有写法来。
+- 测试文件与被测源码同目录，命名 `*.test.ts`（前端 `.test.tsx`）。
+- 这个仓库的注释习惯是**写明「为什么」**（尤其是反直觉的裁决与踩过的坑），改动时保留/更新注释，不要留与代码不符的旧注释。
 
 ## License
 
 By contributing, you agree that your contributions will be licensed under the **AGPL-3.0-only** license.
 
-本项目由维护者个人主导：贡献欢迎，但功能取舍与项目方向由维护者最终裁定（暂不设 CLA）。
-
+本项目为个人主导维护：贡献欢迎，但功能取舍与方向由维护者裁定。
