@@ -27,7 +27,7 @@
 - **稳定性 / 性能**：扫描与目录变更探测改异步（不再卡死事件循环）；ffprobe 探针加硬截止；boot 回填加 5 分钟墙钟预算（原来每次启动可能 3.3 小时重 I/O）；字幕读取改异步 + 超时；字幕观察目录异步预热；两次扫描间的「新片抢跑」节流从 30 分钟降到 5 分钟。
 - **片源与配额**：ASSRT token 失效（20001）熔断；轮内片源熔断（死源不再逐条重试，生产实测省 35% 预算）。
 - **识别与调度**：识别门（含 CJK 标题、高置信文件名、媒体类型双向核验、人工绑定）；字幕队列新文件优先；按需取字幕（对某部 / 某一集立即抓一次）；新文件落盘立即踢巡检；巡检进行中扫描到新文件会排队一轮；深探测间隔可配（`ROOT_PROBE_DEEP_EVERY_MIN`）。
-- **时间轴校验**：校验 sweep 接进 daemon（默认关闭，`VERIFY_SWEEP_ENABLED` 开关）；`unverifiable` 冷却窗重检；灰区 unverifiable 带分数；集号兜底（纯数字目录、中文集名「第N集」）。
+- **时间轴校验**：校验 sweep 接进 daemon（默认关闭，`VERIFY_SWEEP_ENABLED` 开关）；`unverifiable` 冷却窗重检；灰区 unverifiable 带分数；集号兜底（纯数字目录、中文集名「第N集」）；**音频能量窗口兜底**（`VERIFY_AUDIO_TIER`：无参考源时只解 ~65s 音频做互相关，按窗口字节预算跳过 4K 重码流，`VERIFY_SKIP_EMBEDDED_TIER` 云盘部署建议同开）。
 - **可观测**：`/api/v2/ready` 的 503 带人类可读原因；健康检查看媒体根可读性（防挂载断了 9 天还 healthy）；覆盖格显示「这个文件正在做什么」与最近一次找字幕的逐文件明细。
 
 镜像也由本仓库的 GitHub Actions 构建：`ghcr.io/jarvishsu/subtitle-scout:latest`。

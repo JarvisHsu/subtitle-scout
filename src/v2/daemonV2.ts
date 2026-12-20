@@ -41,6 +41,7 @@ import type { EmbeddedSubtitleTrack } from '../files/streamProbe.js'
 // 三张表在生产各 0 行 ⇒ 整套校验从未跑过一次，`subtitle_verify` 恒 0 行，字幕不同步无人发现。
 import { runVerifySweep, shouldRunVerifySweep, VERIFY_SWEEP_META_KEY } from '../subtitleVerify/verifySweep.js'
 import { verifyAndRecord } from '../subtitleVerify/verifySubtitle.js'
+import { findAudioOffset } from '../subtitleVerify/audioAlign.js'
 import { SubtitleVerifyRepo } from './subtitleVerifyRepo.js'
 import { mapWithConcurrency } from './probeConcurrency.js'
 // C21 回填 pass 用它把 works.id（'tmdb:<id>'）解回 TMDB id。复用 ownIds 这一份唯一解析入口，
@@ -475,6 +476,13 @@ export interface DaemonV2Deps {
    * 可以只开前者做小批量验证，也可以在 I/O 快的部署上两者都保持默认。
    */
   verifySkipEmbeddedTier?: () => boolean
+
+  /**
+   * #5（2026-12-20）：无参考源时是否启用**音频能量窗口**兜底（见 subtitleVerify/audioAlign.ts）。
+   * 默认关闭（缺席 = 关）——它每条要解 ~65 秒音频（1080p 冷读 10~20s），在没有 `size`/
+   * `duration_sec` 守卫的部署上可能很贵。云盘部署（skipEmbeddedTier=true）建议打开。
+   */
+  verifyAudioTier?: () => boolean
 
   /** G-6（2026-12-10）：校验巡检的**时间门**（毫秒）。省略 → VERIFY_SWEEP_EVERY_MS（15 分钟）。
    *
@@ -3894,14 +3902,41 @@ export class ScoutDaemonV2 {
     this.verifySweepInFlight = true
     const repo = new SubtitleVerifyRepo(this.deps.db)
     const clock = () => this.deps.now?.() ?? Date.now()
+    // #5：音频兜底的代价守卫要读该文件的 size/duration_sec（按字节预算跳过 4K 重码流窗口）。
+    // 查不到行/列缺失 → 传 null，audioAlign 内部按"无预算可算"放行，由超时兜底。
+    const audioOn = this.deps.verifyAudioTier?.() === true
+    const fileMeta = (videoPath: string): { sizeBytes: number | null; durationSec: number | null } => {
+      if (!audioOn) return { sizeBytes: null, durationSec: null }
+      try {
+        const row = this.deps.db
+          .prepare('SELECT size, duration_sec FROM files WHERE path = ?')
+          .get(videoPath) as { size: number | null; duration_sec: number | null } | undefined
+        return {
+          sizeBytes: typeof row?.size === 'number' ? row.size : null,
+          durationSec: typeof row?.duration_sec === 'number' ? row.duration_sec : null,
+        }
+      } catch {
+        return { sizeBytes: null, durationSec: null }
+      }
+    }
     void runVerifySweep({
       db: this.deps.db,
       repo,
-      verify: (c) =>
-        verifyAndRecord(repo, c.itemId, c.videoPath, c.subtitlePath, clock(), {
+      verify: (c) => {
+        const meta = fileMeta(c.videoPath)
+        return verifyAndRecord(repo, c.itemId, c.videoPath, c.subtitlePath, clock(), {
           // S-11：按部署代价决定要不要抽内嵌轨（云盘上约 30 分钟/条）。
           skipEmbeddedTier: this.deps.verifySkipEmbeddedTier?.() === true,
-        }),
+          // #5：无参考源时的音频能量窗口兜底（默认关）。
+          findAudioOffset: audioOn
+            ? (videoPath, spans) => findAudioOffset(videoPath, spans, {
+                sizeBytes: meta.sizeBytes,
+                durationSec: meta.durationSec,
+                onNote: (msg) => this.deps.log(`verify audio: ${msg}`),
+              })
+            : undefined,
+        })
+      },
       log: (m) => this.deps.log(m),
       now: clock,
       // S-7 的 v2 候选查询：注入它才读 `files`（旧查询读的三张表在生产恒 0 行）。

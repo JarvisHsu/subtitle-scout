@@ -448,3 +448,77 @@ describe('G-39: 灰区 unverifiable 的 detail 必须带实际分数（证据可
     expect(r.detail).toContain('score=0.712')
   })
 })
+
+// #5（2026-12-20）：无参考源时的音频能量窗口兜底（findAudioOffset 注入）。
+// 走的是"直接证据（①内嵌轨/②同目录）优先，拿不到才用间接的音频能量"的顺序——
+// 这里钉住：什么时候用、三值怎么判、出异常怎么隔离。
+describe('#5 · findAudioOffset 音频兜底档', () => {
+  const audioFinding = (offsetMs: number, score = 0.6) => ({
+    offsetMs,
+    score,
+    detail: `audio 2/2 window(s) agree offset=${offsetMs}ms r=${score.toFixed(3)}`,
+  })
+
+  it('无参考源 + 音频档给出 +2000ms → shifted（referenceTier=audio，offsetMs 原样落库）', async () => {
+    let called = 0
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async () => { called++; return audioFinding(2000) },
+    })
+    expect(called).toBe(1)
+    expect(r.verdict).toBe('shifted')
+    expect(r.offsetMs).toBe(2000)
+    expect(r.referenceTier).toBe('audio')
+    expect(r.score).toBe(0.6)
+    expect(r.detail).toContain('ref=audio')
+  })
+
+  it('偏移小于显著门槛（200ms）→ aligned，且 offsetMs 落 null（残值是噪声，不外带）', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async () => audioFinding(200),
+    })
+    expect(r.verdict).toBe('aligned')
+    expect(r.offsetMs).toBeNull()
+    expect(r.referenceTier).toBe('audio')
+  })
+
+  it('负偏移（字幕偏早）同样判 shifted', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async () => audioFinding(-1500),
+    })
+    expect(r.verdict).toBe('shifted')
+    expect(r.offsetMs).toBe(-1500)
+  })
+
+  it('音频档返回 null（不可靠/超预算）→ 仍落 unverifiable: no reference source', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async () => null,
+    })
+    expect(r.verdict).toBe('unverifiable')
+    expect(r.detail).toContain('no reference source')
+    expect(r.referenceTier).toBeNull()
+  })
+
+  it('音频档抛异常 → 隔离成"没结论"（不是把整条检测变 failed）', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async () => { throw new Error('ffmpeg exploded') },
+    })
+    expect(r.verdict).toBe('unverifiable')
+    expect(r.detail).toContain('no reference source')
+  })
+
+  it('已有参考源（①/② 层）时**不**调音频档：能用强的就不用弱的', async () => {
+    let called = 0
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: embeddedRef, offsetMs: 0, score: 1 }),
+      findAudioOffset: async () => { called++; return audioFinding(9999) },
+    })
+    expect(called).toBe(0)
+    expect(r.verdict).toBe('aligned')
+    expect(r.referenceTier).toBe('embedded')
+  })
+})

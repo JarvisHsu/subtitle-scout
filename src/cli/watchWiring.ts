@@ -151,6 +151,8 @@ export function buildDaemonV2Deps(args: WatchWiringArgs): DaemonV2Deps {
     // 部署后改 env 需要重启进程才生效，但**读的时机**仍应在每次用时，这样测试能替换它。
     verifySweepEnabled: () => envFlag(process.env[VERIFY_SWEEP_ENABLED_ENV]),
     verifySkipEmbeddedTier: () => envFlag(process.env[VERIFY_SKIP_EMBEDDED_TIER_ENV]),
+    // #5（2026-12-20）：无参考源时的音频能量窗口兜底（见 subtitleVerify/audioAlign.ts）。
+    verifyAudioTier: () => envFlag(process.env[VERIFY_AUDIO_TIER_ENV]),
     // G-6：巡检时间门可由 env 覆盖（分钟）。缺省/非法/≤0 一律返回 undefined，
     // 让 daemon 回落到 VERIFY_SWEEP_EVERY_MS —— 不在这一层编默认值，避免两处默认不一致。
     verifySweepEveryMs: () => {
@@ -181,6 +183,9 @@ export const VERIFY_SWEEP_EVERY_MIN_ENV = 'VERIFY_SWEEP_EVERY_MIN'
 
 /** 校验时跳过参考源①层（抽内嵌轨）的 env 名。云盘部署建议打开。 */
 export const VERIFY_SKIP_EMBEDDED_TIER_ENV = 'VERIFY_SKIP_EMBEDDED_TIER'
+
+/** #5：无参考源时启用音频能量窗口兜底的 env 名（默认关，需显式 1/true/on/yes）。 */
+export const VERIFY_AUDIO_TIER_ENV = 'VERIFY_AUDIO_TIER'
 
 /**
  * 环境变量布尔开关的**唯一**解析口（供上面两个开关与测试共用）。

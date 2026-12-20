@@ -54,6 +54,11 @@ services:
       # 代价：深探测会递归列 ≤3 层目录（冷缓存实测 102 秒/107 个目录），调太小会持续占用 FUSE。
       # 只在这里透传**管道**，具体值放服务器 .env（不入库），改值不必重新构建镜像。
       ROOT_PROBE_DEEP_EVERY_MIN: ${ROOT_PROBE_DEEP_EVERY_MIN:-30}
+      # 时间轴校验（issue #5）：巡检总开关 / 云盘跳过内嵌轨层 / 无参考源时音频能量窗口兜底。
+      # 三项默认全关（昂贵 I/O）；云盘部署建议在服务器 .env 里都设 1（见 README「时间轴校验」）。
+      VERIFY_SWEEP_ENABLED: ${VERIFY_SWEEP_ENABLED:-}
+      VERIFY_SKIP_EMBEDDED_TIER: ${VERIFY_SKIP_EMBEDDED_TIER:-}
+      VERIFY_AUDIO_TIER: ${VERIFY_AUDIO_TIER:-}
       SCAN_INTERVAL_MS: ${SCAN_INTERVAL_MS:-}
       LOG_RETAIN_DAYS: ${LOG_RETAIN_DAYS:-}
       # 跳过原产地即目标语言的影视(如目标中文时跳过国产剧,避免为它们空跑找字幕)
