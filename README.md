@@ -30,7 +30,7 @@
 - **时间轴校验**：校验 sweep 接进 daemon（默认关闭，`VERIFY_SWEEP_ENABLED` 开关）；`unverifiable` 冷却窗重检；灰区 unverifiable 带分数；集号兜底（纯数字目录、中文集名「第N集」）。
 - **可观测**：`/api/v2/ready` 的 503 带人类可读原因；健康检查看媒体根可读性（防挂载断了 9 天还 healthy）；覆盖格显示「这个文件正在做什么」与最近一次找字幕的逐文件明细。
 
-镜像也由本仓库的 GitHub Actions 构建：`ghcr.io/jarvis-hsu/subtitle-scout:latest`。
+镜像也由本仓库的 GitHub Actions 构建：`ghcr.io/jarvishsu/subtitle-scout:latest`。
 
 ![Subtitle Scout: media detail page](docs/screenshots/app-detail-en.png)
 
@@ -181,8 +181,8 @@ Wait 10-20 seconds for the container to initialize.
 If `ghcr.io` is slow or blocked on your network, pull through a mirror and retag (third-party mirrors proxy ghcr.io by path; verify the digest yourself):
 
 ```bash
-docker pull ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest
-docker tag ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest ghcr.io/jarvis-hsu/subtitle-scout:latest
+docker pull ghcr.1ms.run/jarvishsu/subtitle-scout:latest
+docker tag ghcr.1ms.run/jarvishsu/subtitle-scout:latest ghcr.io/jarvishsu/subtitle-scout:latest
 ```
 
 ### Step 4: Complete Setup Wizard
@@ -298,8 +298,8 @@ docker compose up -d
 若 `ghcr.io` 拉取缓慢或被墙，可走镜像源再改标签（第三方镜像按路径代理，digest 请自行核对）：
 
 ```bash
-docker pull ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest
-docker tag ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest ghcr.io/jarvis-hsu/subtitle-scout:latest
+docker pull ghcr.1ms.run/jarvishsu/subtitle-scout:latest
+docker tag ghcr.1ms.run/jarvishsu/subtitle-scout:latest ghcr.io/jarvishsu/subtitle-scout:latest
 ```
 
 然后按这个顺序操作：
