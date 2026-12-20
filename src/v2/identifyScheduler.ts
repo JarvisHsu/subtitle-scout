@@ -4,7 +4,7 @@
 // 写库门（防幻觉）：agent 报的 tmdbId 必须通过 verifyEvidence 机械核验才落库。
 // 404 终态：getDetails 返回 null → last_error='tmdb-404'，永不重试（spec-gap B2）。
 import type { ScoutDb } from './db.js'
-import { verifyEvidence, titleFromDir, hasSeasonToken, IDENTIFY_GATE_VERSION, type TmdbEvidence } from './identify.js'
+import { verifyEvidence, titleFromDir, hasSeasonToken, yearsFromFilename, IDENTIFY_GATE_VERSION, type TmdbEvidence } from './identify.js'
 import { parseFilename } from '../recognition/parseFilename.js'
 import type { IdentifyWorkerDeps, IdentifyReport, WorkDirFacts } from '../agent/identifyWorker.js'
 // #21b：完整留痕进 runs 时复用**同一个** capDetail（不手抄一份截断口径，同 C30 的既有教训）。
@@ -254,6 +254,9 @@ export async function runIdentifyWorkDir(
       year: details.year,
       mediaType,
       episodeCount,
+      // #6（2026-12-20）：全语言别名进标题候选（details.altTitles 在 IdentifyWorkerDeps 上
+      // 是 optional——旧构造点没有它 → 空数组，证据门行为与之前逐字一致）。
+      altTitles: details.altTitles ?? [],
     }
     const check = verifyEvidence(evidence, {
       dirName: facts.dirName,
@@ -271,6 +274,9 @@ export async function runIdentifyWorkDir(
       looseFileTitles: anyFileTitles(facts.files),
       // D-4：目录名里的季/集标记（`全1-5季` 等）= "这是剧集"的独立结构证据。
       dirHasSeasonToken: hasSeasonToken(facts.dirName),
+      // #6（2026-12-20）：文件名年份集合——电影的年份冲突门用（目录名不带年份时只靠它）。
+      // 只收 **movies** 的候选在 verifyEvidence 里才生效；TV 的文件名年份是播出年，不参与。
+      fileYears: [...new Set(facts.files.flatMap((f) => yearsFromFilename(f.filename)))].sort((a, b) => a - b),
       // 🔴 2026-08-08 实测：必须用 titleFromDir 清洗后的标题（去掉年份/花括号），
       // 不能传原始 dirName——带年份的目录名会让 normalize 后的字符串多出年份数字导致
       // 永不匹配（Chainsaw Man Reze Arc 的 ': ' vs '- ' 差异 + 年份 2025 实测踩中）。

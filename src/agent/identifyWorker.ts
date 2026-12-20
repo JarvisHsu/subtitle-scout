@@ -38,6 +38,10 @@ export interface IdentifyWorkerDeps {
       id: number; title: string; originalTitle: string | null; year: number | null;
       overview: string | null; posterPath: string | null; genreIds: number[] | null;
       originLanguage: string | null; chineseTitles: string[]
+      /** #6（2026-12-20）：**全语言**别名（TMDB translations + alternative_titles 全部条目）。
+       *  可选理由同 backdropPath：几十个既有构造点不破坏；识别证据门用它做标题候选——
+       *  只靠 zh 的 chineseTitles 会漏掉 `Shanghai Beach` → `The Bund` 这类非中文别名。 */
+      altTitles?: string[]
       /** TMDB 横版背景图路径（R-F13 活动页「在跑」卡片；v42 的 works.backdrop_path 的数据来源）。
        *
        *  **可选**且与 posterPath 的必填形成对照——这是刻意的，理由与 getExternalIds 同源：
@@ -183,7 +187,7 @@ export async function runIdentify(
   })
 
   const detailsTool = tool({
-    description: `Get full details of a TMDB candidate (id/title/originalTitle/year/originLanguage/chineseTitles). Use this to verify a candidate matches the directory before writing.`,
+    description: `Get full details of a TMDB candidate (id/title/originalTitle/year/originLanguage/chineseTitles/altTitles). Use this to verify a candidate matches the directory before writing.`,
     inputSchema: z.object({ tmdbId: z.string().regex(/^\d+$/), mediaType: z.enum(['tv', 'movie']) }),
     execute: async ({ tmdbId, mediaType }) => {
       const d = await deps.tmdb.getDetails(mediaType, tmdbId)
@@ -195,6 +199,9 @@ export async function runIdentify(
         year: d.year,
         originLanguage: d.originLanguage,
         chineseTitles: d.chineseTitles,
+        // #6：全语言别名也交给 agent——目录名/文件名可能是英文或地区的别名
+        // （如 `Shanghai Beach` 之于 `The Bund`），只给中文译名会让它认不出。
+        altTitles: d.altTitles ?? [],
       }
     },
   })
