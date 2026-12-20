@@ -2121,7 +2121,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     // V 是"已 covered 且 sub_recheck_at 在未来"的那一行——生产里那 14 个的形态
     seedRow(db, V, { sub_status: 'covered', sub_recheck_at: NOW + 5 * DAY })
     const { deps } = diskDeps(ENTRIES)
-    const cleanup = vi.fn(() => [])
+    const cleanup = vi.fn((_finalPath: string, _knownEntries?: string[]): string[] => [])
     const daemon = new ScoutDaemonV2(mkDeps(db, {
       roots: ['/media'], ...deps, fileExists: () => true, cleanupDuplicates: cleanup,
     }))
@@ -2131,7 +2131,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     expect(cleanup, '未到点也必须被清扫到——否则重复品要等下一个 7 天窗').toHaveBeenCalled()
     // 传的是**规范件**路径 + 本次扫描已缓存的那份目录清单（复用，不另发 readdir）。
     // ⚠️ 路径由 `node:path.join` 拼出 ⇒ Windows 上是反斜杠，断言时归一化。
-    const [passedPath, passedEntries] = cleanup.mock.calls[0]! as [string, string[]]
+    const [passedPath, passedEntries] = cleanup.mock.calls[0]!
     expect(passedPath.replace(/\\/g, '/')).toBe(SUB)
     expect(passedEntries).toEqual(ENTRIES)
     // 观察窗不被这次清扫推动（清扫不是观察）
@@ -2145,7 +2145,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     const db = openDb(':memory:')
     seedRow(db, V, { sub_status: 'covered', sub_recheck_at: NOW + 5 * DAY })
     const { deps } = diskDeps(['E01.mkv', 'E01.zh-Hans.srt', 'E02.mkv'])   // 规范件在，但没有 (n)
-    const cleanup = vi.fn(() => [])
+    const cleanup = vi.fn((_finalPath: string, _knownEntries?: string[]): string[] => [])
     const daemon = new ScoutDaemonV2(mkDeps(db, {
       roots: ['/media'], ...deps, fileExists: () => true, cleanupDuplicates: cleanup,
     }))
@@ -2154,7 +2154,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
 
     // 清扫这一趟**跑到了**（下面那条用例证明），但它拿到的清单里没有 (n) 候选
     for (const call of cleanup.mock.calls) {
-      const entries = call[1] as string[]
+      const entries = call[1] ?? []
       expect(entries.some((x) => /\(\d+\)/.test(x)), `清单里出现了 (n)：${entries.join(',')}`).toBe(false)
     }
     db.close()
@@ -2167,7 +2167,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     seedRow(db, V, { sub_status: 'covered', sub_recheck_at: NOW + 5 * DAY })
     seedRow(db, V2, { sub_status: 'covered', sub_recheck_at: NOW + 5 * DAY })   // V2 也已在库
     const { deps } = diskDeps(ENTRIES)
-    const cleanup = vi.fn(() => [])
+    const cleanup = vi.fn((_finalPath: string, _knownEntries?: string[]): string[] => [])
     const daemon = new ScoutDaemonV2(mkDeps(db, {
       roots: ['/media'], ...deps, fileExists: () => true, cleanupDuplicates: cleanup,
     }))
@@ -2182,7 +2182,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     const db = openDb(':memory:')
     seedRow(db, V, { sub_status: null, sub_recheck_at: NOW + 5 * DAY })
     const { deps } = diskDeps(ENTRIES)
-    const cleanup = vi.fn(() => [])
+    const cleanup = vi.fn((_finalPath: string, _knownEntries?: string[]): string[] => [])
     const daemon = new ScoutDaemonV2(mkDeps(db, {
       roots: ['/media'], ...deps, fileExists: () => true, cleanupDuplicates: cleanup,
     }))
