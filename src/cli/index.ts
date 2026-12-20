@@ -430,12 +430,14 @@ async function cmdWatch() {
                 if (!d) return null
                 // 中文标题与原始语言是**增益**（catch 兜住）：TMDB 的这两个副接口挂掉不该让
                 // 整次识别失败——身份认定只依赖 getDetails 本体（同 tmdbCatalog 的既有口径）。
-                const zhTexts = await tmdb.getChineseTexts(mt, id).catch(() => ({ titles: [] as string[], overview: null as string | null }))
+                const zhTexts = await tmdb.getChineseTexts(mt, id).catch(() => ({ titles: [] as string[], altTitles: [] as string[], overview: null as string | null }))
                 const ol = await tmdb.getOriginLanguage(mt, id).catch(() => null)
                 return {
                   id: Number(id), title: d.title || d.originalTitle || String(id),
                   originalTitle: d.originalTitle ?? null, year: d.year, overview: d.overview,
                   posterPath: d.posterPath, genreIds: d.genreIds,
+                  // #6（2026-12-20）：全语言别名，供识别证据门匹配（如 Shanghai Beach → The Bund）。
+                  altTitles: zhTexts.altTitles ?? [],
                   // v42 / R-F13 接线：横版背景图。TmdbClient.getDetails 早就在解析
                   // backdrop_path（tmdb.ts:325，v16 详情页重设计时加的），此前在**这一行**
                   // 被丢弃 → works.backdrop_path 无论加不加列都恒 NULL。

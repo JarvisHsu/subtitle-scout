@@ -879,3 +879,34 @@ describe('TmdbClient baseUrl/proxyUrl deployment knobs', () => {
     expect('dispatcher' in (seenInit as Record<string, unknown>)).toBe(false)
   })
 })
+
+// #6（2026-12-20）：altTitles —— 全语言/全地区别名，只喂识别证据门（verifyEvidence），
+// 不进 works.chinese_titles / UI。这里钉住：收了哪些、去重、不污染 titles 原口径。
+describe('TmdbClient.getChineseTexts 的 altTitles（#6：全语言别名）', () => {
+  it('收全部语言/地区别名（en translation + US alternative title），去重；titles 原口径仍是 zh-only', async () => {
+    const { client } = mkClient({ translations: ldrTranslations, alternativeTitles: ldrAltTitles })
+    const r = await client.getChineseTexts('tv', '86831')
+    // titles 行为不变：只含 CJK 的中文变体（不含英文）
+    expect(r.titles).toEqual(['爱，死亡和机器人', '愛，死亡與機器人', '爱死亡与机器人', '爱、死亡 & 机器人'])
+    expect(r.altTitles).toContain('Love, Death & Robots')  // en translation
+    expect(r.altTitles).toContain('Love Death Robots')      // US alternative title（旧口径会丢）
+    expect(r.altTitles).toContain('爱，死亡和机器人')
+    expect(new Set(r.altTitles).size).toBe(r.altTitles.length) // 去重
+  })
+
+  it('生产实案 Shanghai Beach：US 别名进 altTitles（旧 titles 没有它 → title mismatch）', async () => {
+    const { client } = mkClient({
+      translations: { translations: [{ iso_639_1: 'zh', iso_3166_1: 'HK', data: { name: '上海灘' } }] },
+      alternativeTitles: { results: [{ iso_3166_1: 'US', title: 'Shanghai Beach' }, { iso_3166_1: 'HK', title: '上海灘' }] },
+    })
+    const r = await client.getChineseTexts('tv', '15855')
+    expect(r.titles).toEqual(['上海灘'])
+    expect(r.altTitles).toContain('Shanghai Beach')
+    expect(r.altTitles).toContain('上海灘')
+  })
+
+  it('两端点都失败 → 降级为 { titles: [], altTitles: [], overview: null }（增益路径不抛）', async () => {
+    const { client } = mkClient({ translationsStatus: 500, altStatus: 500 })
+    expect(await client.getChineseTexts('tv', '1')).toEqual({ titles: [], altTitles: [], overview: null })
+  })
+})

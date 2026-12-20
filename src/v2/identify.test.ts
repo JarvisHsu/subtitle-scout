@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { titleFromDir, searchCandidates, verifyEvidence, yearFromDir, yearFolderTypoOk, applyYearFolderTypoGate, hasSeasonToken } from './identify.js'
+import { titleFromDir, searchCandidates, verifyEvidence, yearFromDir, yearsFromFilename, yearFolderTypoOk, applyYearFolderTypoGate, hasSeasonToken } from './identify.js'
 import type { FindSubtitleBatchReport } from '../agent/findSubtitleWorker.schemas.js'
 
 describe('titleFromDir（目录名 → 标题）', () => {
@@ -594,5 +594,137 @@ describe('verifyEvidence · 第 ⑤ 条腿：单季最大集数（提案 3.4）'
     expect(verifyEvidence(cand(18), flat(36, 'x'), 'iPartment', []).ok).toBe(true)   // 36 === 2×18
     expect(verifyEvidence(cand(73), flat(36, 'x'), 'iPartment', []).ok).toBe(false)  // 36 < ceil(36.5)=37
     expect(verifyEvidence(cand(17), flat(36, 'x'), 'iPartment', []).ok).toBe(false)  // 36 > 34
+  })
+})
+
+// #6（2026-12-20）：识别准确率两处修订——
+// ① 全语言别名（altTitles）进标题候选：生产实案 `Shanghai.Beach.1980.EP01-EP25…` 识别到
+//    TMDB tv 15855（The Bund / 上海灘）却被 `title mismatch` 拒，连人工 bind 都 422；
+// ② 电影文件名年份冲突门：生产实案 `Punisher.War.Zone.2008…` 被错绑到 The Punisher (2004)。
+describe('#6 · altTitles 全语言别名进标题候选', () => {
+  // 生产实案目录名原样（与线上 files.dir 一致）
+  const SHANGHAI_DIR = 'Shanghai.Beach.1980.EP01-EP25.WEB-DL.1080i.X264.AAC.Mandarin&Cantonese.CHS.52movieba'
+  const bund = {
+    id: 'tmdb:15855', title: 'The Bund', originalTitle: '上海灘', year: 1980,
+    mediaType: 'tv' as const,
+    altTitles: ['Shanghai Beach', 'The Bund', '上海滩'],
+  }
+  const facts = {
+    dirName: SHANGHAI_DIR, fileCount: 25, seasons: [], hasSeasonDirs: false,
+    fileTitles: [], looseFileTitles: [], dirHasSeasonToken: false,
+  }
+
+  it('🔴 生产实案：candidate title 是 The Bund，目录名只有英文别名 Shanghai Beach → 通过', () => {
+    expect(verifyEvidence(bund, facts, titleFromDir(SHANGHAI_DIR), ['上海灘'])).toEqual({ ok: true })
+  })
+
+  it('没有 altTitles（旧调用点）时同一候选仍然 title mismatch（行为不变）', () => {
+    const { altTitles: _drop, ...noAlt } = bund
+    const r = verifyEvidence(noAlt, facts, titleFromDir(SHANGHAI_DIR), ['上海灘'])
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.reason).toContain('title mismatch')
+  })
+
+  it('误放防线：altTitles 也救不了无关候选', () => {
+    const other = { ...bund, id: 'tmdb:1', title: 'Completely Different', originalTitle: null, altTitles: ['Nope Show'] }
+    const r = verifyEvidence(other, facts, titleFromDir(SHANGHAI_DIR), ['上海灘'])
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.reason).toContain('title mismatch')
+  })
+
+  it('altTitles 只放松标题腿、不放松双证据条：无年份/无类型证据仍然拒绝', () => {
+    const r = verifyEvidence(
+      { ...bund, year: null },
+      { ...facts, dirName: 'Shanghai.Beach.EP01-EP25.WEB-DL', fileTitles: [], looseFileTitles: [] },
+      titleFromDir('Shanghai.Beach.EP01-EP25.WEB-DL'),
+      [],
+    )
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.reason).toContain('no independent')
+  })
+})
+
+describe('#6 · 电影文件名年份冲突门（fileYears）', () => {
+  const punisher2004 = { id: 'tmdb:7220', title: 'The Punisher', originalTitle: 'The Punisher', year: 2004, mediaType: 'movie' as const }
+  const dir = '漫威 惩罚者2 4K REMUX原盘 杜比视界 国英双音轨 内封字幕'
+
+  it('🔴 生产实案：目录名「惩罚者2」+ 文件名 2008，候选 2004 → 判 year mismatch 拒绝', () => {
+    const r = verifyEvidence(
+      punisher2004,
+      { dirName: dir, fileCount: 1, seasons: [], hasSeasonDirs: false, fileYears: [2008] },
+      titleFromDir(dir), ['惩罚者', '神鬼制裁', '復仇王'],
+    )
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.reason).toContain('year mismatch')
+    if (!r.ok) expect(r.reason).toContain('candidate=2004')
+    if (!r.ok) expect(r.reason).toContain('2008')
+  })
+
+  it('文件名年份与候选相差 ≤2 年（跨年上映容差）→ 不拦，走后续结构证据', () => {
+    const r = verifyEvidence(
+      punisher2004,
+      { dirName: '惩罚者 The Punisher', fileCount: 1, seasons: [], hasSeasonDirs: false, fileYears: [2005] },
+      '惩罚者 The Punisher', ['惩罚者'],
+    )
+    expect(r.ok).toBe(true) // movie + 无季目录 + 1 文件 → 结构证据过
+  })
+
+  it('文件名多个年份（1917.2019）：只要有一个与候选相符就通过', () => {
+    const cand = { id: 'tmdb:530915', title: '1917', originalTitle: '1917', year: 2019, mediaType: 'movie' as const }
+    const r = verifyEvidence(
+      cand,
+      { dirName: '1917 (2019)', fileCount: 1, seasons: [], hasSeasonDirs: false, fileYears: [1917, 2019] },
+      '1917',
+    )
+    expect(r.ok).toBe(true)
+  })
+
+  it('TV **不**受文件名年份门约束（单集文件名是播出年，与剧集首播年可差多年）', () => {
+    const show = { id: 'tmdb:1396', title: 'Breaking Bad', originalTitle: 'Breaking Bad', year: 2008, mediaType: 'tv' as const }
+    const r = verifyEvidence(
+      show,
+      { dirName: 'Breaking Bad S05', fileCount: 16, seasons: [5], hasSeasonDirs: true, fileYears: [2013] },
+      'Breaking Bad S05',
+    )
+    expect(r.ok).toBe(true)
+  })
+
+  it('fileYears 缺席（旧调用点）→ 行为与之前逐字一致', () => {
+    const r = verifyEvidence(
+      punisher2004,
+      { dirName: dir, fileCount: 1, seasons: [], hasSeasonDirs: false },
+      titleFromDir(dir), ['惩罚者', '神鬼制裁', '復仇王'],
+    )
+    expect(r.ok).toBe(true)
+  })
+
+  it('候选年份为 null（TMDB 无年份）→ 门不启用', () => {
+    const r = verifyEvidence(
+      { ...punisher2004, year: null },
+      { dirName: dir, fileCount: 1, seasons: [], hasSeasonDirs: false, fileYears: [2008] },
+      titleFromDir(dir), ['惩罚者'],
+    )
+    expect(r.ok).toBe(true)
+  })
+})
+
+describe('yearsFromFilename（文件名 → 4 位年份集合）', () => {
+  it('常规发布命名：Punisher.War.Zone.2008.2160p… → [2008]', () => {
+    expect(yearsFromFilename('Punisher.War.Zone.2008.2160p.BluRay.REMUX.DV.HDR.HEVC.mkv')).toEqual([2008])
+  })
+  it('片名本身是年份：1917.2019.1080p → [1917, 2019]（都收，由调用方 any 匹配）', () => {
+    expect(yearsFromFilename('1917.2019.1080p.BluRay.mkv')).toEqual([1917, 2019])
+  })
+  it('SxxExx 文件名：The.Expanse.S01E01.2015… → [2015]', () => {
+    expect(yearsFromFilename('The.Expanse.S01E01.2015.2160p.WEB-DL.mkv')).toEqual([2015])
+  })
+  it('分辨率 1920x1080 不是年份', () => {
+    expect(yearsFromFilename('Movie.1920x1080.x264.mkv')).toEqual([])
+  })
+  it('5 位以上数字不截出假年份：120089', () => {
+    expect(yearsFromFilename('x.120089.mkv')).toEqual([])
+  })
+  it('无年份 → []', () => {
+    expect(yearsFromFilename('01.mp4')).toEqual([])
   })
 })

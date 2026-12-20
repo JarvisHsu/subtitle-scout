@@ -149,14 +149,26 @@ export class TmdbClient {
     }
   }
 
-  /** /translations + /alternative_titles 双取：中文标题变体（官方译名优先）+ zh 简介。
+  /** /translations + /alternative_titles 双取：中文标题变体（官方译名优先）+ zh 简介 + 全部别名。
    *  overview 与标题共用同一 CN→TW→HK→SG rank（不另发明顺序），取首个非空；无 → null。
-   *  任何失败静默降级（增益路径）：单端点失败不连坐，全失败 → { titles: [], overview: null }。
+   *  任何失败静默降级（增益路径）：单端点失败不连坐，全失败 → { titles: [], altTitles: [], overview: null }。
    *  2026-09-01 由 getChineseTitles 重构而来（中文界面简介仍英文的修复）：identify 链路
-   *  原本就在打这两个端点，zh overview 是同一响应里白拿的，不多一次网络往返。 */
-  async getChineseTexts(mediaType: 'tv' | 'movie', tmdbId: string): Promise<{ titles: string[]; overview: string | null }> {
+   *  原本就在打这两个端点，zh overview 是同一响应里白拿的，不多一次网络往返。
+   *
+   *  `altTitles`（2026-12-20，#6）：**所有语言、所有地区**的别名（translations 的 name/title +
+   *  alternative_titles 的全部 iso_3166_1），仅作识别证据用，**不进 works.chinese_titles / UI**。
+   *
+   *  为什么必须单独带出来：`titles` 只收 CJK 的 zh 变体，对"英文/原名与上线地区译名不同"的作品
+   *  系统性失明。生产实案：`Shanghai.Beach.1980.EP01-EP25...` 目录，TMDB tv 15855 的
+   *  title 是 `The Bund`、zh 译名 `上海灘`，而 `Shanghai Beach` 是它的 US 别名——旧的
+   *  titles 里没有它，于是在识别门落 `title mismatch`，连人工 bind 也被同一道门 422 拒掉。
+   *  alternative_titles 响应本来就在手里（上面②层同一次请求），白拿。 */
+  async getChineseTexts(
+    mediaType: 'tv' | 'movie',
+    tmdbId: string,
+  ): Promise<{ titles: string[]; altTitles: string[]; overview: string | null }> {
     // 两端点并发；Promise.allSettled，一端失败不连坐。
-    const [translations, altTitles] = await Promise.allSettled([
+    const [translations, altTitlesRes] = await Promise.allSettled([
       this.getJson(`/${mediaType}/${tmdbId}/translations`),
       this.getJson(`/${mediaType}/${tmdbId}/alternative_titles`),
     ])
@@ -166,9 +178,15 @@ export class TmdbClient {
       const t = s?.trim()
       if (t && CJK.test(t) && !out.includes(t)) out.push(t)
     }
+    // 全语言别名：上限 60 条（真实条目通常 <15，上限只防病态响应撑爆写库/DTO）。
+    const altOut: string[] = []
+    const pushAlt = (s?: string) => {
+      const t = s?.trim()
+      if (t && altOut.length < 60 && !altOut.includes(t)) altOut.push(t)
+    }
     let overview: string | null = null
 
-    // ① translations：iso_639_1==='zh' 的官方译名，按 CN→TW→HK→SG 顺序（空串跳过）。
+    // ① translations：zh 的官方译名按 CN→TW→HK→SG 排序进 titles；全语言进 altTitles。
     if (translations.status === 'fulfilled' && translations.value) {
       const list = (translations.value.translations as TmdbTranslation[] | undefined) ?? []
       const rank: Record<string, number> = { CN: 0, TW: 1, HK: 2, SG: 3 }
@@ -180,18 +198,20 @@ export class TmdbClient {
         const o = t.data?.overview?.trim()
         if (o) { overview = o; break }
       }
+      for (const t of list) pushAlt(mediaType === 'tv' ? t.data?.name : t.data?.title)
     }
 
-    // ② alternative_titles：iso_3166_1 ∈ {CN,TW,HK} 的 title（tv 响应字段 results，movie 是 titles）。
-    if (altTitles.status === 'fulfilled' && altTitles.value) {
-      const d = altTitles.value
+    // ② alternative_titles：CN/TW/HK 的进 titles（原口径），**全部地区/语言**的进 altTitles。
+    if (altTitlesRes.status === 'fulfilled' && altTitlesRes.value) {
+      const d = altTitlesRes.value
       const list = ((d.results ?? d.titles) as TmdbAltTitle[] | undefined) ?? []
       for (const t of list) {
         if (['CN', 'TW', 'HK'].includes(t.iso_3166_1 ?? '')) push(t.title)
+        pushAlt(t.title)
       }
     }
 
-    return { titles: out, overview }
+    return { titles: out, altTitles: altOut, overview }
   }
 
   /** 拿全部中文标题变体，官方译名优先。任何失败静默返回 []（增益路径）。

@@ -67,8 +67,15 @@ export function searchCandidates(dirName: string): string[] {
  *  **重新入队**一次。
  *
  *  **谁触发重跑**：就是这个队列谓词本身——不存在第二个触发器（没有 cron、没有显式重扫）。
- *  重跑仍判 404 时盖上当前版本戳 → 此后收敛，不会每轮重试。 */
-export const IDENTIFY_GATE_VERSION = 1
+ *  重跑仍判 404 时盖上当前版本戳 → 此后收敛，不会每轮重试。
+ *
+ *  ## 修订记录
+ *  - v1（2026-09-18，D-4）：初版。
+ *  - v2（2026-12-20，#6）：两处证据门修订——① 全语言别名进标题候选（`altTitles`，
+ *    修 `Shanghai Beach` → `The Bund` 这类被 `title mismatch` 拒掉的合法识别）；
+ *    ② 电影的文件名年份冲突门（`fileYears`，修 `Punisher.War.Zone.2008` 被错绑到
+ *    The Punisher 2004）。旧行里被旧门误判成 `tmdb-404` 的，靠这次版本递增重新入队。 */
+export const IDENTIFY_GATE_VERSION = 2
 
 export interface TmdbEvidence {
   id: string
@@ -77,6 +84,11 @@ export interface TmdbEvidence {
   year: number | null
   mediaType: 'tv' | 'movie'
   episodeCount?: number
+  /** #6（2026-12-20）：TMDB **全语言**别名（translations + alternative_titles 全部条目）。
+   *  与 `chineseTitles` 分开：后者只收 CJK 的 zh 变体（还兼做 works.chinese_titles 的展示/
+   *  搜索素材），而识别门的标题证据需要英文/地区别名才能认 `Shanghai Beach` 这类目录名。
+   *  缺席 = 视为没有（旧调用点行为不变）。 */
+  altTitles?: string[]
 }
 
 export interface DirFacts {
@@ -107,6 +119,12 @@ export interface DirFacts {
    *  「该作品是剧集」的**独立结构证据**，见 `hasSeasonToken` 的完整论证。
    *  缺席 = 视为无该证据（旧调用点行为不变）。 */
   dirHasSeasonToken?: boolean
+  /** #6（2026-12-20）：该 work_dir 下**文件名**里出现的年份（`yearsFromFilename` 抽出的
+   *  4 位年份集合）。只用于**电影**的年份冲突门——目录名可能只写「惩罚者2」不带年份，
+   *  文件名 `Punisher.War.Zone.2008...` 才带。TV 不用它：单集文件名上是**播出年**，
+   *  与剧集首播年（candidate.year）可以差好几年，拿它比会误杀一切老剧的新季。
+   *  缺席 = 不启用该门（旧调用点行为不变）。 */
+  fileYears?: number[]
 }
 
 export function verifyEvidence(
@@ -122,6 +140,10 @@ export function verifyEvidence(
   const titleCandidates = [normalize(candidate.title)]
   if (candidate.originalTitle != null) titleCandidates.push(normalize(candidate.originalTitle))
   for (const c of chineseTitles) titleCandidates.push(normalize(c))
+  // #6（2026-12-20）：全语言别名也进标题候选。生产实案：`Shanghai.Beach.1980.EP01-EP25...`
+  // 的 TMDB tv 15855 主标题是 `The Bund`、zh 译名 `上海灘`，`Shanghai Beach` 只是它的 US 别名
+  // → 旧门只认 title/originalTitle/zh 变体，落 `title mismatch`（人工 bind 也走同一道门、同样被拒）。
+  for (const c of candidate.altTitles ?? []) titleCandidates.push(normalize(c))
   const normTarget = normalize(targetTitle)
 
   /** 一组标题候选与一个"被测串"的匹配判据——**唯一一份**，目录名腿与文件名腿共用。
@@ -192,6 +214,29 @@ export function verifyEvidence(
   const titleOk = dirLegOk || fileTitlesWide.some((ft) => matches(titleCandidates, ft))
   if (!titleOk) {
     return { ok: false, reason: `title mismatch: candidate="${candidate.title}" vs dir="${targetTitle}"` }
+  }
+  // 证据 1.5（#6，2026-12-20）：**电影的文件名年份冲突门**。
+  //
+  // 生产实案：`漫威 惩罚者2 4K REMUX原盘…（子目录）` 里 `Punisher.War.Zone.2008.2160p…mkv`，
+  // 被绑到 tmdb:7220 `The Punisher`（2004）——目录名里的「惩罚者」是 2004 版中文译名的
+  // 字面片段（CJK 子串门放行），目录名无年份、又没有季目录、电影单文件目录照样命中
+  // `movie && fileCount<=10` 那条兜底腿 ⇒ 一部 2008 年的续集被判成 2004 年的第一部。
+  // 而**文件名里的 2008** 是白纸黑字的独立结构证据，原门只从目录名取年份（`yearFromDir`），
+  // 从不看文件名里的年份，于是这条冲突完全没被拦住。
+  //
+  // 判据：文件名年份集合非空，且没有任何一个与候选年份相距 ≤2 年 → 拒。
+  // 为什么容差 2：与 `yearFolderTypoOk`（目录年 vs TMDB 年差 1–2 视为文件夹笔误）同一口径，
+  // 跨年上映/电影节年份差 1 年很常见。为什么只用于 movie：见 DirFacts.fileYears 的论证
+  // （TV 单集文件名上是播出年，不是剧集首播年）。
+  // 缺席（旧调用点/无年份文件名）→ 不启用该门，行为与之前逐字一致。
+  const fileYears = dirFacts.fileYears ?? []
+  if (candidate.mediaType === 'movie' && candidate.year !== null && fileYears.length > 0) {
+    if (!fileYears.some((y) => Math.abs(y - candidate.year!) <= 2)) {
+      return {
+        ok: false,
+        reason: `year mismatch: candidate=${candidate.year} vs filename year(s)=${fileYears.join('/')}`,
+      }
+    }
   }
   // 证据 2：独立结构证据（年份 / 类型 / 集数）
   //  - 年份：candidate.year 与目录名里的年份一致（如果目录名有年份）
@@ -381,4 +426,27 @@ export function applyYearFolderTypoGate(
 export function yearFromDir(dirName: string): number | null {
   const m = dirName.match(/(?:\(|\[)?(\d{4})(?:\)|\])?/)
   return m ? Number(m[1]) : null
+}
+
+/**
+ * #6（2026-12-20）：从**文件名**抽 4 位年份（1900–2099），去重升序。
+ *
+ * 为什么单独写而不复用 `yearFromDir`：`yearFromDir` 是"取第一个 4 位数字"的宽松匹配（服务
+ * 目录名），对文件名会先撞上标题数字（`1917.2019` 的 1917、`2049` 的续集号）——那些**也**
+ * 是合法年份语义（片名年份），所以这里把**所有** 4 位年份都收进集合，由调用方用
+ * "任一与候选年份相距 ≤2 年即算相符"的规则判定；1917.2019 里 2019 在集合里，不会误杀。
+ *
+ * 两个必须的护栏：
+ * - 前后不能紧贴数字（防 5 位以上的数字被截出假年份）；
+ * - 后一个字符不能是 `x`/`X`/`×`（`1920x1080` 是分辨率不是年份）。
+ */
+export function yearsFromFilename(filename: string): number[] {
+  const out = new Set<number>()
+  const re = /(?:^|[^0-9])((?:19|20)\d{2})(?=$|[^0-9xX×])/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(filename)) !== null) {
+    const y = Number(m[1])
+    if (y >= 1900 && y <= 2099) out.add(y)
+  }
+  return [...out].sort((a, b) => a - b)
 }
