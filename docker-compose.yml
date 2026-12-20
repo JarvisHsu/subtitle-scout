@@ -4,7 +4,7 @@
 # 想同时用 Jellyfin 当播放器（和 scout 的字幕功能完全无关，纯粹图省事）？见 docker-compose.bundle.yml。
 services:
   subtitle-scout:
-    image: ghcr.io/fancydirty/subtitle-scout:latest
+    image: ghcr.io/jarvis-hsu/subtitle-scout:latest
     container_name: subtitle-scout
     restart: unless-stopped
     # 容器内 PID 1 默认是 node（Dockerfile CMD 直接跑 dist/cli/index.js）——普通进程不具备

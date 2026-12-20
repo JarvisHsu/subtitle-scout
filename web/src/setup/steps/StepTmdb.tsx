@@ -21,7 +21,7 @@ const CN_PRESET_SNIPPET = [
 ].join('\n')
 /** README「大陆网络环境」节的 GitHub 锚点（README 内部链接同款拼法）。 */
 const CN_PRESET_README_URL =
-  'https://github.com/fancydirty/subtitle-scout#大陆网络环境tmdb-直连不通怎么办'
+  'https://github.com/JarvisHsu/subtitle-scout#大陆网络环境tmdb-直连不通怎么办'
 
 /** 「大陆网络预设」引导块：恒显示（UI 文案全英语铁律，不做语言探测分流）。展开态含
  *  compose env 两行 + 复制钮（lib/copyText：LAN 纯 http 下 execCommand 兜底）+ README 链接。 */

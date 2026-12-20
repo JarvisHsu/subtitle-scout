@@ -2,62 +2,59 @@
 
 [中文](./CONTRIBUTING.md)
 
-Thank you for considering a contribution.
+This repository is a personally maintained fork of [fancydirty/subtitle-scout](https://github.com/fancydirty/subtitle-scout) (AGPL-3.0). Upstream has been largely inactive since September 2026; decisions here follow **this fork's deployment scenario**. Please file issues and PRs in **this** repository, not upstream.
 
-## Code of conduct
+## Workflow: issue → branch → PR → green CI → merge
 
-Be respectful, specific, and professional.
+Do not push to `main` directly. Open an issue first, branch from `main`, open a PR, and merge once CI is green.
 
-## How to contribute
+```bash
+git checkout main
+git pull --ff-only origin main
+git checkout -b fix/subtitle-read-timeout
+# ...edit, test, commit, push...
+git push -u origin fix/subtitle-read-timeout
+```
 
-### Reporting bugs
+- Branch names: `feat/xxx`, `fix/xxx`, `docs/xxx`, `chore/xxx`, `refactor/xxx`.
+- Link the issue with `Closes #N` in the PR body; delete the remote branch after merge.
 
-Before opening an issue:
+## Commit messages
 
-- Search existing [issues](https://github.com/fancydirty/subtitle-scout/issues)
-- Confirm the behavior is a defect, not a missing credential or misconfigured root
-
-Include:
-
-- OS and version
-- `docker --version` if relevant
-- Reproduction steps
-- Logs or a stack trace
-- Expected vs actual behavior
-
-Do not paste real API keys, media paths, or hostnames.
-
-### Suggesting features
-
-Open an issue first. State the use case: who needs it, and what fails today. Prefer changes that improve the core find / translate / install loop over one-off site-specific hacks.
-
-### Pull requests
-
-1. Fork and clone.
-2. Branch from current `main`.
-3. Match existing TypeScript style (`strict`).
-4. Add tests for the behavior you change. Do not lock in the wrong UI or daemon contract.
-5. Run `npm test` and `npm test --prefix web` for the packages you touch.
-6. Use conventional commits (`feat:`, `fix:`, `docs:`).
-7. In the PR body: what changed, why, how you tested. Link issues with `Closes #n`.
-
-## Layout
+Chinese + prefix, one thing per commit (matching the existing history):
 
 ```
-subtitle-scout/
-├── src/          # daemon, adapters, CLI, dashboard API
-├── web/          # dashboard
-├── docs/         # public guides (credentials, architecture notes)
-└── CONTRIBUTING.md
+fix(G-43): 修掉 needsRecheck 冷却窗误伤撤销的问题
+feat(web): 覆盖格显示「这个文件正在做什么」
+docs(readme): 换成自己的仓库身份
 ```
+
+## Must be green before merging
+
+Same as `.github/workflows/test.yml`:
+
+```bash
+npm ci
+npm ci --prefix web
+npx tsc --noEmit
+npx vitest run
+cd web && npx tsc --noEmit && npx vitest run
+```
+
+Run whichever side you touched; CI on Linux is the source of truth. On Windows a number of existing tests fail because POSIX paths such as `/media/...` resolve to `D:\media\...` — that is a platform difference, not a regression.
+
+## PR checklist
+
+1. What changed and why.
+2. How it was verified (commands, results).
+3. Any data / deployment impact (DB schema, env vars, compose image or mounts).
 
 ## Documentation
 
-- New user-facing behavior: update `README.md` (English and Chinese sections) and, if it is a credential flow, both `docs/GET_CREDENTIALS.md` and `docs/GET_CREDENTIALS.en.md`.
-- New settings keys: document them next to the existing secrets table.
+- New user-facing behavior: update both the English and Chinese sections of `README.md`.
+- Credential flow changes: update both `docs/GET_CREDENTIALS.md` and `docs/GET_CREDENTIALS.en.md`.
+- New settings: add them to the README env table and `.env.example`.
 
 ## License
 
-Contributions are licensed under **AGPL-3.0-only**.
-
-This is a maintainer-led project: contributions are welcome, but scope and direction decisions rest with the maintainer (no CLA for now).
+Contributions are licensed under **AGPL-3.0-only**. This is a maintainer-led fork: contributions are welcome, scope and direction rest with the maintainer.

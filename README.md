@@ -5,19 +5,32 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <a href="https://github.com/fancydirty/subtitle-scout/actions/workflows/test.yml"><img src="https://github.com/fancydirty/subtitle-scout/actions/workflows/test.yml/badge.svg" alt="tests"></a>
-  <a href="https://github.com/fancydirty/subtitle-scout/pkgs/container/subtitle-scout"><img src="https://img.shields.io/badge/ghcr.io-subtitle--scout-2496ED?logo=docker&logoColor=white" alt="ghcr.io image"></a>
-  <a href="https://github.com/fancydirty/subtitle-scout/releases"><img src="https://img.shields.io/github/v/release/fancydirty/subtitle-scout" alt="release"></a>
+  <a href="https://github.com/JarvisHsu/subtitle-scout/actions/workflows/test.yml"><img src="https://github.com/JarvisHsu/subtitle-scout/actions/workflows/test.yml/badge.svg" alt="tests"></a>
+  <a href="https://github.com/JarvisHsu/subtitle-scout/releases"><img src="https://img.shields.io/github/v/release/JarvisHsu/subtitle-scout" alt="release"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A522-339933?logo=node.js&logoColor=white" alt="Node 22 or newer">
-  <a href="https://github.com/fancydirty/subtitle-scout/stargazers"><img src="https://img.shields.io/github/stars/fancydirty/subtitle-scout?style=social" alt="stars"></a>
 </p>
 
 <p align="center">
-  <a href="https://demo.subtitlescout.com"><b>Live demo</b></a> (read-only) ·
-  <a href="https://subtitlescout.com">Website</a> ·
   <a href="#quick-start-5-minutes">English</a> ·
   <a href="#快速上手">中文</a>
 </p>
+
+> [!IMPORTANT]
+> **这是个人维护的衍生版（fork）**：衍生自 [fancydirty/subtitle-scout](https://github.com/fancydirty/subtitle-scout)（AGPL-3.0）。上游最后一次提交是 2026-09-04，此后基本停更；而我们的运行场景（AList / 夸克网盘媒体库、长期无人值守、按内嵌轨校字幕时间轴）与上游不同，因此在本仓库自行维护。**issue / PR 请提到本仓库**，不要打扰原作者。
+>
+> **This is a personally maintained fork** of [fancydirty/subtitle-scout](https://github.com/fancydirty/subtitle-scout) (AGPL-3.0). Upstream's last commit is 2026-09-04 and has been largely inactive since; our deployment scenario (AList / Quark cloud-drive library, unattended long runs, embedded-track subtitle timing verification) differs from upstream's, so this fork is maintained here. Please file issues and PRs in **this** repository.
+
+## 本衍生版和原版有什么不同
+
+`main` 在 `caae8e27`（上游最后一次提交）之上累积了 100+ 个提交，全部围绕「无人值守跑一个网盘媒体库」这个场景：
+
+- **稳定性 / 性能**：扫描与目录变更探测改异步（不再卡死事件循环）；ffprobe 探针加硬截止；boot 回填加 5 分钟墙钟预算（原来每次启动可能 3.3 小时重 I/O）；字幕读取改异步 + 超时；字幕观察目录异步预热；两次扫描间的「新片抢跑」节流从 30 分钟降到 5 分钟。
+- **片源与配额**：ASSRT token 失效（20001）熔断；轮内片源熔断（死源不再逐条重试，生产实测省 35% 预算）。
+- **识别与调度**：识别门（含 CJK 标题、高置信文件名、媒体类型双向核验、人工绑定）；字幕队列新文件优先；按需取字幕（对某部 / 某一集立即抓一次）；新文件落盘立即踢巡检；巡检进行中扫描到新文件会排队一轮；深探测间隔可配（`ROOT_PROBE_DEEP_EVERY_MIN`）。
+- **时间轴校验**：校验 sweep 接进 daemon（默认关闭，`VERIFY_SWEEP_ENABLED` 开关）；`unverifiable` 冷却窗重检；灰区 unverifiable 带分数；集号兜底（纯数字目录、中文集名「第N集」）。
+- **可观测**：`/api/v2/ready` 的 503 带人类可读原因；健康检查看媒体根可读性（防挂载断了 9 天还 healthy）；覆盖格显示「这个文件正在做什么」与最近一次找字幕的逐文件明细。
+
+镜像也由本仓库的 GitHub Actions 构建：`ghcr.io/jarvis-hsu/subtitle-scout:latest`。
 
 ![Subtitle Scout: media detail page](docs/screenshots/app-detail-en.png)
 
@@ -42,7 +55,7 @@ Languages: Chinese has the deepest source coverage. English, Japanese, and Korea
 ## Quick start
 
 ```bash
-git clone https://github.com/fancydirty/subtitle-scout && cd subtitle-scout
+git clone https://github.com/JarvisHsu/subtitle-scout && cd subtitle-scout
 mkdir -p cache && cp .env.example .env
 docker compose up -d
 ```
@@ -58,20 +71,20 @@ coding agent through deployment, configuration, and troubleshooting, end to end.
 **Option 1 — paste this to your agent** (Claude Code, Codex, Gemini CLI,
 Cursor, or any agent that can fetch URLs and run shell commands):
 
-> Fetch https://raw.githubusercontent.com/fancydirty/subtitle-scout/main/skills/subtitle-scout-wizard/SKILL.md
+> Fetch https://raw.githubusercontent.com/JarvisHsu/subtitle-scout/main/skills/subtitle-scout-wizard/SKILL.md
 > and follow it to deploy and configure Subtitle Scout for me. If it references
 > other files, fetch them from the same base path — or clone
-> https://github.com/fancydirty/subtitle-scout and work from `skills/subtitle-scout-wizard/`.
+> https://github.com/JarvisHsu/subtitle-scout and work from `skills/subtitle-scout-wizard/`.
 
 **Option 2 — clone first** (offline-friendly; you need the repo to self-host anyway):
 
-> Clone https://github.com/fancydirty/subtitle-scout, read `skills/subtitle-scout-wizard/SKILL.md`,
+> Clone https://github.com/JarvisHsu/subtitle-scout, read `skills/subtitle-scout-wizard/SKILL.md`,
 > and follow it to deploy and configure Subtitle Scout for me.
 
 **Option 3 — install as a skill** (harnesses supporting the Agent Skills standard):
 
 ```bash
-npx skills add fancydirty/subtitle-scout
+npx skills add JarvisHsu/subtitle-scout
 ```
 
 Then tell your agent: *"Use the subtitle-scout-wizard skill to deploy Subtitle Scout."*
@@ -137,7 +150,7 @@ OpenSubtitles is an international source for Chinese-speaking and non-Chinese-sp
 
 ```bash
 # Clone the repository
-git clone https://github.com/fancydirty/subtitle-scout.git
+git clone https://github.com/JarvisHsu/subtitle-scout.git
 cd subtitle-scout
 
 # Create the cache directory (holds the SQLite DB and logs).
@@ -165,11 +178,11 @@ docker compose up -d
 
 Wait 10-20 seconds for the container to initialize.
 
-If `ghcr.io` is slow or blocked on your network, pull through a mirror and retag — it serves the same image digest:
+If `ghcr.io` is slow or blocked on your network, pull through a mirror and retag (third-party mirrors proxy ghcr.io by path; verify the digest yourself):
 
 ```bash
-docker pull ghcr.1ms.run/fancydirty/subtitle-scout:latest
-docker tag ghcr.1ms.run/fancydirty/subtitle-scout:latest ghcr.io/fancydirty/subtitle-scout:latest
+docker pull ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest
+docker tag ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest ghcr.io/jarvis-hsu/subtitle-scout:latest
 ```
 
 ### Step 4: Complete Setup Wizard
@@ -245,20 +258,20 @@ For detailed configuration, troubleshooting, and development setup, see the sect
 **方式一——把这段话粘贴给你的 agent**（Claude Code / Codex / Gemini CLI /
 Cursor，或任何能抓取 URL 并执行命令的 agent）：
 
-> 抓取 https://raw.githubusercontent.com/fancydirty/subtitle-scout/main/skills/subtitle-scout-wizard/SKILL.md
+> 抓取 https://raw.githubusercontent.com/JarvisHsu/subtitle-scout/main/skills/subtitle-scout-wizard/SKILL.md
 > 并按其中指引为我部署并配置 Subtitle Scout。若其中引用了其他文件，
-> 从同一路径前缀抓取，或直接 clone https://github.com/fancydirty/subtitle-scout
+> 从同一路径前缀抓取，或直接 clone https://github.com/JarvisHsu/subtitle-scout
 > 后在 `skills/subtitle-scout-wizard/` 目录下操作。
 
 **方式二——先 clone**（可离线；自托管本来也需要仓库）：
 
-> Clone https://github.com/fancydirty/subtitle-scout，阅读
+> Clone https://github.com/JarvisHsu/subtitle-scout，阅读
 > `skills/subtitle-scout-wizard/SKILL.md`，并按其中指引为我部署并配置 Subtitle Scout。
 
 **方式三——按 skill 标准安装**（支持 Agent Skills 标准的 harness）：
 
 ```bash
-npx skills add fancydirty/subtitle-scout
+npx skills add JarvisHsu/subtitle-scout
 ```
 
 然后对 agent 说：「用 subtitle-scout-wizard skill 部署 Subtitle Scout」。
@@ -282,11 +295,11 @@ cp .env.example .env
 docker compose up -d
 ```
 
-若 `ghcr.io` 拉取缓慢或被墙，可走镜像源再改标签，digest 与上游一致：
+若 `ghcr.io` 拉取缓慢或被墙，可走镜像源再改标签（第三方镜像按路径代理，digest 请自行核对）：
 
 ```bash
-docker pull ghcr.1ms.run/fancydirty/subtitle-scout:latest
-docker tag ghcr.1ms.run/fancydirty/subtitle-scout:latest ghcr.io/fancydirty/subtitle-scout:latest
+docker pull ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest
+docker tag ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest ghcr.io/jarvis-hsu/subtitle-scout:latest
 ```
 
 然后按这个顺序操作：
@@ -720,6 +733,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 ## Acknowledgements
 
+- 上游项目：[fancydirty/subtitle-scout](https://github.com/fancydirty/subtitle-scout) — 本仓库的衍生基础；设计、文档与绝大部分代码归功于原作者。
 - [LINUX DO](https://linux.do) — a community for people who build. Thanks for having us.
 - [LINUX DO](https://linux.do) — 有理想的新社区，感谢这里的佬友。
 

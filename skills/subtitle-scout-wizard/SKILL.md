@@ -1,6 +1,6 @@
 ---
 name: subtitle-scout-wizard
-description: Deploy, configure, debug, and operate a Subtitle Scout instance (self-hosted subtitle automation, github.com/fancydirty/subtitle-scout) on the user's behalf. Use when the user asks their AI agent to set up Subtitle Scout from zero (docker compose deployment on a local machine, NAS, or remote host), to configure credentials and subtitle sources, to add media directories, to verify a first run, or to diagnose a broken/idle instance (TMDB unreachable, sources failing validation, engine gated, empty scans). The agent does everything it can itself via shell and the container's HTTP API; the user only registers accounts and pastes keys back.
+description: Deploy, configure, debug, and operate a Subtitle Scout instance (self-hosted subtitle automation, github.com/JarvisHsu/subtitle-scout) on the user's behalf. Use when the user asks their AI agent to set up Subtitle Scout from zero (docker compose deployment on a local machine, NAS, or remote host), to configure credentials and subtitle sources, to add media directories, to verify a first run, or to diagnose a broken/idle instance (TMDB unreachable, sources failing validation, engine gated, empty scans). The agent does everything it can itself via shell and the container's HTTP API; the user only registers accounts and pastes keys back.
 compatibility: Requires Docker and network access; designed for deployment agents (Claude Code, Codex, Gemini CLI, or similar)
 ---
 
@@ -64,7 +64,7 @@ failure branch.
 
 ### 2. Deploy
 - **Do**: get the container running on the target host.
-- **How**: `git clone https://github.com/fancydirty/subtitle-scout.git && cd
+- **How**: `git clone https://github.com/JarvisHsu/subtitle-scout.git && cd
   subtitle-scout`, then `mkdir -p cache` (mandatory on Synology/DSM), then
   `cp .env.example .env` and set only `TZ`, then `docker compose up -d`. Mainland
   network: if ghcr pull stalls, use the mirror-retag recipe; pre-plan the TMDB ladder

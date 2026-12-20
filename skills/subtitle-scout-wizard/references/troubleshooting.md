@@ -10,8 +10,8 @@ Check: `docker compose ps` and `docker compose logs --tail 100 subtitle-scout`
 - **Image pull fails / hangs (ghcr.io blocked or slow)** → pull through the mirror and
   retag (same digest as upstream):
   ```bash
-  docker pull ghcr.1ms.run/fancydirty/subtitle-scout:latest
-  docker tag ghcr.1ms.run/fancydirty/subtitle-scout:latest ghcr.io/fancydirty/subtitle-scout:latest
+  docker pull ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest
+  docker tag ghcr.1ms.run/jarvis-hsu/subtitle-scout:latest ghcr.io/jarvis-hsu/subtitle-scout:latest
   docker compose up -d
   ```
 - **Port already in use** (`bind: address already in use`) → set `DASHBOARD_PORT` in
