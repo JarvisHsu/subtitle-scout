@@ -35,7 +35,7 @@ services:
       - /:/hostroot
 
   subtitle-scout:
-    image: ghcr.io/jarvis-hsu/subtitle-scout:latest
+    image: ghcr.io/jarvishsu/subtitle-scout:latest
     container_name: subtitle-scout
     restart: unless-stopped
     # 容器内 PID 1 是 node（Dockerfile CMD 直接跑 dist/cli/index.js）——但普通进程
