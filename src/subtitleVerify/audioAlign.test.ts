@@ -4,6 +4,8 @@ import {
   AUDIO_WINDOW_MS,
   AUDIO_PAD_MS,
   AUDIO_MAX_WINDOW_BYTES,
+  AUDIO_DECODE_TIMEOUT_MS,
+  AUDIO_TOTAL_BUDGET_MS,
   buildEnvelopeDbfs,
   buildCueMask,
   pearsonShiftCurve,
@@ -287,6 +289,29 @@ describe('findAudioOffset（编排 + 共识）', () => {
     })
     expect(r).not.toBeNull()
     expect(r!.offsetMs).toBe(0)
+  })
+
+  it('总墙钟预算耗尽 → 不再开第二窗（第一窗的结论照用，且不会把外层 90s 单条超时拖穿）', async () => {
+    const ours = shiftSpans(truePattern, 2500)
+    let calls = 0
+    const r = await findAudioOffset('/v.mkv', ours, {
+      totalBudgetMs: 1,
+      decode: async (_p, startSec, durSec) => {
+        calls++
+        await new Promise((res) => setTimeout(res, 15))
+        return synthPcm(startSec * 1000, durSec * 1000, activeOf(truePattern))
+      },
+    })
+    expect(calls).toBe(1)
+    expect(r).not.toBeNull()
+    expect(r!.offsetMs).toBe(2500)
+  })
+
+  it('超时常量：单窗 30s × 2 窗口 ≤ 总预算 60s < sweep 单条超时 90s', () => {
+    expect(AUDIO_DECODE_TIMEOUT_MS).toBe(30_000)
+    expect(AUDIO_TOTAL_BUDGET_MS).toBe(60_000)
+    expect(AUDIO_DECODE_TIMEOUT_MS * 2).toBeLessThanOrEqual(AUDIO_TOTAL_BUDGET_MS)
+    expect(AUDIO_TOTAL_BUDGET_MS).toBeLessThan(90_000)
   })
 
   it('decode 返回 null（超时/失败）→ null', async () => {
