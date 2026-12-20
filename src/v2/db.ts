@@ -1625,6 +1625,64 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
       db.exec('ALTER TABLE files ADD COLUMN work_id_source TEXT')
     }
   },
+
+  // v48（G-5 SLA 仪器化，2026-12-10）：files 表加 `first_seen_at` / `covered_at` 两列，
+  // 用来计算「影片加入网盘 → 装上可用字幕」的端到端时延（目标 A 的唯一可测基础）。
+  //
+  // ── 为什么必须有这两列 ────────────────────────────────────────────────────
+  // 在此之前 files 表**没有任何"首次发现"或"何时覆盖"的时刻**：`updated_at` 会被每一次
+  // upsert / 探测 / 判决反复覆盖，`mtime` 是文件自己的时间（云端上传时间，不是我们发现的时间）。
+  // 实测（2026-12-09）想算 SLA 时只能退而求其次装外部采样器，靠它比对两次快照的差分——
+  // 那个办法既不准（5 分钟粒度）又跨不过进程重启。这两列把它变成一条 SQL。
+  //
+  // ── 为什么用触发器而不是改调用点 ──────────────────────────────────────────
+  // 写 `sub_status='covered'` 的地方不止一处：扫描观察（R24"covered 只有扫描能写"）、
+  // 装盘成功后的 markCovered、人工绑定/纠正路径。逐个改是在赌"没有第五处"，而且以后新增
+  // 写入点一定会漏。触发器挂在表上，**任何写入方都逃不掉**，这是这里唯一可靠的接法。
+  //
+  //   · files_first_seen：INSERT 时写一次 now()，之后永不改（首次发现时刻天然只写一次）
+  //   · files_covered_at：sub_status 变成 'covered' 的那一刻写 now()，之后保持（重复覆盖不刷时间）
+  //
+  // 两条触发器都只 `UPDATE ... SET <时间列>`，SET 列表里不含 sub_status，而另一条触发器是
+  // `UPDATE OF sub_status` —— SQLite 的 UPDATE OF 只在列出现在 SET 里才触发，故**不会递归**。
+  //
+  // 存量 305 行：两列都是 NULL。**不伪造**——我们确实没记录过它们的首次发现时刻，
+  // 拿 updated_at 或 mtime 回填等于编造数据。SLA 统计天然只涵盖 v48 之后入库的行，
+  // 这一点必须在报告里写清楚，不能拿它冒充全库。
+  (db) => {
+    const exists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'")
+      .get()
+    if (!exists) return
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>)
+        .map((c) => c.name),
+    )
+    if (!columns.has('first_seen_at')) {
+      db.exec('ALTER TABLE files ADD COLUMN first_seen_at INTEGER')
+    }
+    if (!columns.has('covered_at')) {
+      db.exec('ALTER TABLE files ADD COLUMN covered_at INTEGER')
+    }
+    // 毫秒时间戳（与 updated_at / mtime 同口径），不用 strftime 的秒级——混用会让时延差三个数量级。
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS files_first_seen
+      AFTER INSERT ON files
+      BEGIN
+        UPDATE files SET first_seen_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+         WHERE id = NEW.id AND first_seen_at IS NULL;
+      END
+    `)
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS files_covered_at
+      AFTER UPDATE OF sub_status ON files
+      WHEN NEW.sub_status = 'covered' AND (OLD.sub_status IS NULL OR OLD.sub_status <> 'covered')
+      BEGIN
+        UPDATE files SET covered_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+         WHERE id = NEW.id AND covered_at IS NULL;
+      END
+    `)
+  },
 ]
 
 /** pre-fold（v9 折叠之前，Jellyfin 时代）老库的结构指纹：series.poster_tag 列存在。

@@ -2121,7 +2121,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     // V 是"已 covered 且 sub_recheck_at 在未来"的那一行——生产里那 14 个的形态
     seedRow(db, V, { sub_status: 'covered', sub_recheck_at: NOW + 5 * DAY })
     const { deps } = diskDeps(ENTRIES)
-    const cleanup = vi.fn(() => [])
+    const cleanup = vi.fn((_finalPath: string, _knownEntries?: string[]): string[] => [])
     const daemon = new ScoutDaemonV2(mkDeps(db, {
       roots: ['/media'], ...deps, fileExists: () => true, cleanupDuplicates: cleanup,
     }))
@@ -2131,7 +2131,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     expect(cleanup, '未到点也必须被清扫到——否则重复品要等下一个 7 天窗').toHaveBeenCalled()
     // 传的是**规范件**路径 + 本次扫描已缓存的那份目录清单（复用，不另发 readdir）。
     // ⚠️ 路径由 `node:path.join` 拼出 ⇒ Windows 上是反斜杠，断言时归一化。
-    const [passedPath, passedEntries] = cleanup.mock.calls[0]! as [string, string[]]
+    const [passedPath, passedEntries] = cleanup.mock.calls[0]!
     expect(passedPath.replace(/\\/g, '/')).toBe(SUB)
     expect(passedEntries).toEqual(ENTRIES)
     // 观察窗不被这次清扫推动（清扫不是观察）
@@ -2145,7 +2145,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     const db = openDb(':memory:')
     seedRow(db, V, { sub_status: 'covered', sub_recheck_at: NOW + 5 * DAY })
     const { deps } = diskDeps(['E01.mkv', 'E01.zh-Hans.srt', 'E02.mkv'])   // 规范件在，但没有 (n)
-    const cleanup = vi.fn(() => [])
+    const cleanup = vi.fn((_finalPath: string, _knownEntries?: string[]): string[] => [])
     const daemon = new ScoutDaemonV2(mkDeps(db, {
       roots: ['/media'], ...deps, fileExists: () => true, cleanupDuplicates: cleanup,
     }))
@@ -2154,7 +2154,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
 
     // 清扫这一趟**跑到了**（下面那条用例证明），但它拿到的清单里没有 (n) 候选
     for (const call of cleanup.mock.calls) {
-      const entries = call[1] as string[]
+      const entries = call[1] ?? []
       expect(entries.some((x) => /\(\d+\)/.test(x)), `清单里出现了 (n)：${entries.join(',')}`).toBe(false)
     }
     db.close()
@@ -2167,7 +2167,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     seedRow(db, V, { sub_status: 'covered', sub_recheck_at: NOW + 5 * DAY })
     seedRow(db, V2, { sub_status: 'covered', sub_recheck_at: NOW + 5 * DAY })   // V2 也已在库
     const { deps } = diskDeps(ENTRIES)
-    const cleanup = vi.fn(() => [])
+    const cleanup = vi.fn((_finalPath: string, _knownEntries?: string[]): string[] => [])
     const daemon = new ScoutDaemonV2(mkDeps(db, {
       roots: ['/media'], ...deps, fileExists: () => true, cleanupDuplicates: cleanup,
     }))
@@ -2182,7 +2182,7 @@ describe('ScoutDaemonV2.scanOnce · P4 编号重复字幕的独立清扫（摆�
     const db = openDb(':memory:')
     seedRow(db, V, { sub_status: null, sub_recheck_at: NOW + 5 * DAY })
     const { deps } = diskDeps(ENTRIES)
-    const cleanup = vi.fn(() => [])
+    const cleanup = vi.fn((_finalPath: string, _knownEntries?: string[]): string[] => [])
     const daemon = new ScoutDaemonV2(mkDeps(db, {
       roots: ['/media'], ...deps, fileExists: () => true, cleanupDuplicates: cleanup,
     }))
@@ -4249,6 +4249,60 @@ describe('ScoutDaemonV2 · D17 embedded_langs 存量回填 pass（C38 + C43）',
     // 巡检照常发生（meta 被写）= 回填不是主巡检的前置条件。回填是增益，它挂了
     // 顶多是存量行晚一天重判；把它做成阻塞项就是"一个 ffprobe 故障停掉整条流水线"。
     expect(lastInspectAt(db)).not.toBeNull()
+    db.close()
+  })
+
+  it('🔴 G-1：探针永久不返回（模拟卡在 D 态的 ffprobe）→ 硬截止生效，扫描照常结束', async () => {
+    // 生产事故（2026-12-09）：三个 ffprobe 卡在 `wchan=request_wait_answer`（夸克 FUSE 上
+    // 不可中断的读），daemon 同步 await 它们 → 主循环停摆 25 分钟（CPU 0%、日志一行不打、
+    // 维护拍 / 校验 sweep / 巡检全部饿死）。关键点：`streamProbe` 里 execFile 的 timeout
+    // 只能发信号，**D 态进程杀不掉**，回调永远不来。所以截止必须加在 Promise 这一层。
+    const db = openDb(':memory:')
+    const fs = fakeFsWithProbe({ '/media': [P] }, { [P]: { mtimeMs: 5000, size: BIG } })
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      ...fs.deps,
+      probe: () => new Promise(() => {}),
+      probeDuration: () => new Promise(() => {}),
+      probeDeadlineMs: 40,
+    }))
+    const t0 = Date.now()
+    await scan(daemon)
+    // 没有截止的话这里会永远不返回（测试会超时），而不是断言失败——所以这条断言同时守住了
+    // "能结束"和"结束得快"两件事。
+    expect(Date.now() - t0).toBeLessThan(3000)
+    // 行必须已入库：截止只影响两列是否探到值，不影响扫描主流程。
+    const s = stateOf(db, P)
+    expect(s).toBeTruthy()
+    // 探不到值 = NULL（不是 '[]'）：不可用 ≠ 零轨，写成 '[]' 会让 judge 下次直接跳过找字幕。
+    expect(s.embedded_langs).toBeNull()
+    db.close()
+  })
+
+  it('🔴 G-14：回填预算为 0 ⇒ 一行都不探、不写，行保持 NULL 等下次启动', async () => {
+    // 一次回填最多 200 行、单行探针可达 120s、并发 2 ⇒ 最坏 3.3 小时连续重 I/O，
+    // 而且每次容器启动都重来一遍。生产实测（2026-12-10 03:05/03:09）容器正是在启动回填
+    // 期间反复 ready=000、mount namespace 被搞坏。有预算才有界。
+    const db = openDb(':memory:')
+    const P1 = '/media/Show/a.mkv'
+    const P2 = '/media/Show/b.mkv'
+    seedLegacyFile(db, P1)
+    seedLegacyFile(db, P2)
+    const probeCalls: string[] = []
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: [],
+      probe: async (p: string) => { probeCalls.push(p); return [{ lang: 'eng', codec: 'subrip', isImageBased: false }] },
+      probeDuration: async () => 1200,
+      backfillBudgetMs: 0,   // 一开跑就超预算
+      listVideoFiles: () => [],
+    }))
+    await backfill(daemon)
+
+    // 一行都不该被探到
+    expect(probeCalls).toEqual([])
+    // 且**不写库**：写了就等于把它们从 `embedded_langs IS NULL` 的重试范围里删掉
+    expect(stateOf(db, P1).embedded_langs).toBeNull()
+    expect(stateOf(db, P2).embedded_langs).toBeNull()
     db.close()
   })
 
@@ -7217,7 +7271,52 @@ describe('ScoutDaemonV2.requestInspect · 手动点火', () => {
     db.close()
   })
 
-  it('🔴 巡检进行中再 requestInspect() → already_running', async () => {
+  it('🔴 G-37：巡检进行中扫描发现新文件 → 排队一轮（不丢弃，不等 360min 闸）', async () => {
+    // 生产证据：2026-12-12 Thunderbolts 发现→识别空转 43min、Mosquito Bowl 42min，
+    // 日志里对应 `already_running` —— 新文件请求被丢弃，只能等下一轮自然巡检。
+    const db = openDb(':memory:')
+    const now = 1_000_000_000_000
+    // 种子：一个已有作品+文件（needs_subtitle=1），让第一轮巡检能进到 subtitleWorker
+    db.prepare(`INSERT INTO works (id, title, media_type, created_at, updated_at) VALUES (?,?,?,?,?)`)
+      .run('tmdb:g37', 'G37 Show', 'tv', now, now)
+    db.prepare(`INSERT INTO files (path, dir, filename, size, mtime, work_dir, work_id, needs_subtitle, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(VIDEO, '/media/C', 'E01.mkv', BIG, 1000, '/media/C', 'tmdb:g37', 1, now)
+    // 扫描时额外看见一个**库里没有**的文件 → upserted=1 → 走 R11 抢跑那条路
+    const NEW_FILE = '/media/C/E02.mkv'
+    const logs: string[] = []
+    let release!: () => void
+    const hanging = new Promise<void>((r) => { release = r })
+    let daemon!: ScoutDaemonV2
+    const subtitleWorker = vi.fn(async () => {
+      if (subtitleWorker.mock.calls.length === 1) await hanging
+      return { installed: [], no_safe_match: [], retry_later: [], hardsub_assumed: [] }
+    })
+    daemon = new ScoutDaemonV2(mkDeps(db, {
+      ...backoffMedia(subtitleWorker),
+      now: () => now,
+      listVideoFiles: () => [VIDEO, NEW_FILE],
+      log: (m: string) => { logs.push(m) },
+    }))
+
+    const ctrl = new AbortController()
+    const p = daemon.run(ctrl.signal)
+    // 等第一轮巡检真的进到 subtitleWorker（此时 inspecting=true）
+    await vi.waitFor(() => { expect(subtitleWorker).toHaveBeenCalled() }, { timeout: 5000 })
+
+    // 巡检进行中再来一次扫描，且扫到了库里没有的新文件
+    await (daemon as any).scanOnce(ctrl.signal)
+    await vi.waitFor(() => {
+      expect(logs.some((m) => m.includes('已排队一轮'))).toBe(true)
+    }, { timeout: 5000 })
+
+    release()
+    ctrl.abort()
+    await p
+    db.close()
+  })
+
+  it('🔴 G-37：巡检进行中再 requestInspect() → already_running', async () => {
     const db = openDb(':memory:')
     const now = 1_000_000_000_000
     db.prepare(`INSERT INTO works (id, title, media_type, created_at, updated_at) VALUES (?,?,?,?,?)`)

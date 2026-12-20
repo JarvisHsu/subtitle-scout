@@ -437,9 +437,41 @@ describe('verifySweep', () => {
     it('全部失败也不抛（daemon 的既有纪律：一条坏字幕不能炸后台循环）', async () => {
       for (let i = 1; i <= 3; i++) seedEpisode(`ep${i}`, 'covered')
       const verify = vi.fn(async () => { throw new Error('boom') })
+      // G-17 后：连续 3 条失败且零成功 ⇒ 判定媒体链路不可用、中止本轮（仍不抛）。
+      // 实测依据（2026-12-10 20:01:39.079~.085Z）：13 条失败全在 6 毫秒内 —— 同一次挂载抖动。
       await expect(runVerifySweep(makeDeps({ verify }))).resolves.toEqual({
-        checked: 0, skipped: 0, failed: 3, budgetSkipped: 0,
+        checked: 0, skipped: 0, failed: 3, budgetSkipped: 0, abortedByMediaChain: true,
       })
+    })
+
+    it('🔴 G-24：遇到 ENOTCONN 立即中止 —— **即便本轮已经成功过几条**', async () => {
+      // 生产实测（06:18）`检查 2 / 失败 18`（90%）：中途偶然成功一条就让 G-17 的
+      // "连续 3 条且零成功"失效，整轮窗口仍被烧在已断开的挂载上。
+      for (let i = 1; i <= 6; i++) seedEpisode(`ep${i}`, 'covered')
+      let n = 0
+      const verify = vi.fn(async () => {
+        n++
+        if (n === 1) return { verdict: 'aligned' as const, offsetMs: null, score: 1, referenceTier: 'sibling', detail: 'x', subtitleHash: 'h' }
+        throw new Error('our subtitle unreadable [ENOTCONN] (retryable): /x')
+      })
+      const r = await runVerifySweep(makeDeps({ verify }))
+      expect(r.abortedByMediaChain).toBe(true)
+      expect(r.checked).toBe(1)
+      expect(verify).toHaveBeenCalledTimes(2)   // 第 1 条成功、第 2 条 ENOTCONN 后立刻停
+    })
+
+    it('🔴 G-17：连续失败但中途成功过一条 ⇒ **不中止**（那是坏字幕，不是链路问题）', async () => {
+      for (let i = 1; i <= 5; i++) seedEpisode(`ep${i}`, 'covered')
+      let n = 0
+      // 前两条失败，第三条成功，之后继续：不应触发中止
+      const verify = vi.fn(async () => {
+        n++
+        if (n <= 2) throw new Error('boom')
+        return { verdict: 'aligned' as const, offsetMs: null, score: 1, referenceTier: 'sibling', detail: 'x', subtitleHash: 'h' }
+      })
+      const r = await runVerifySweep(makeDeps({ verify }))
+      expect(r.abortedByMediaChain).toBeUndefined()
+      expect(r.checked).toBeGreaterThan(0)
     })
 
     it('单条超时被计为失败并继续（且不落库——不知道结论时写假结论会让它永不重试）', async () => {
@@ -516,8 +548,13 @@ describe('verifySweep', () => {
       )
     })
 
-    it('巡检间隔远大于单次扫描预算（低频：不是热路径）', () => {
-      expect(VERIFY_SWEEP_EVERY_MS).toBeGreaterThan(VERIFY_SWEEP_BUDGET_MS * 5)
+    it('巡检间隔不小于单次扫描预算（跑满一轮前不会重开，叠加由 inFlight 兜底）', () => {
+      // G-6（2026-12-10）：原来是 `> BUDGET_MS * 5`（8min×5=40min），那条是按
+      // "间隔拉长没有成本"定的。生产实测推翻了这个前提：225 个 covered 条目待校验，
+      // 1h 闸要 11 小时，而单轮 20 条只花十几秒。真正的重叠保护是 maybeVerifySweep 的
+      // inFlight 守卫（跑着就不再踢），间隔只需不小于预算，不必留 5 倍。
+      // 保留"不小于预算"这一条：否则会出现一轮还没跑完、下一轮又被排上的排队假象。
+      expect(VERIFY_SWEEP_EVERY_MS).toBeGreaterThanOrEqual(VERIFY_SWEEP_BUDGET_MS)
     })
 
     // 这条锁住 2026-07-31 那次上调的**目的**：铺量速度。原配置（6h × 5 条）要 14 天才走完

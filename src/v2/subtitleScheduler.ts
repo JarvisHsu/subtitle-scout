@@ -152,7 +152,13 @@ export function listSubtitleQueue(
     FROM files f JOIN works w ON f.work_id = w.id
     WHERE ${SUBTITLE_QUEUE_WHERE}
     ${scopeClause}
-    ORDER BY w.id, f.season, f.episode
+    -- 🔴 G-4（2026-12-10）：原来按 w.id 排序，即按 TMDB id 排。
+    -- TMDB id 与"这片什么时候被我加进来"毫无关系，于是一个刚上传的新片如果 id 排得靠后，
+    -- 就要等整个队列跑完才轮到它 —— 直接吃满 30 分钟 SLA 预算（识别队列早已是 mtime 倒序，
+    -- 只有字幕队列漏了）。改成"新文件优先"：按该作品最新那个文件的 mtime 倒序；
+    -- 同一作品内部仍按季/集顺序（用窗口函数而不是把 mtime 混进逐行排序，否则同一季的
+    -- 集数会被打乱，调度器按集推进的语义就变了）。
+    ORDER BY MAX(f.mtime) OVER (PARTITION BY w.id) DESC, w.id, f.season, f.episode
   `).all(includeBackoff ? 1 : 0, now, ...(scopePaths ?? [])) as Array<{
     work_id: string; title: string; original_title: string | null; year: number | null;
     overview: string | null; chinese_titles: string | null; media_type: string;

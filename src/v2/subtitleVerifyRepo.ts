@@ -1,4 +1,8 @@
 import type { ScoutDb } from './db.js'
+// verifySweep 只用 `import type` 引本模块，所以这里是**单向**运行时依赖，不会成环。
+// 复用同一个常量而不是各写一份：候选选取与"要不要重检"必须是同一个冷却口径，
+// 否则会出现"选出来了但被 needsRecheck 拒掉"的空转（生产实测：检查 0 / 跳过 20）。
+import { VERIFY_RECHECK_UNVERIFIABLE_MS } from '../subtitleVerify/verifySweep.js'
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
@@ -257,12 +261,27 @@ export class SubtitleVerifyRepo {
    *
    * 哈希必须参与判断，否则同名原地替换（下载新字幕覆盖旧文件、或平移过时间轴后回写）
    * 路径不变，会被误判"检过了不用再检"而永久沿用作废结论。
+   *
+   * 🔴 G-2（2026-12-10）：`unverifiable` **不是结论，是"不知道"**，必须允许按冷却窗重检。
+   * 生产事故：2026-12-09 挂载失效期间跑出的 46 条 `unverifiable`，其 detail 是
+   * "our subtitle unreadable or has no cues" —— 那是**环境故障**（文件根本读不到），
+   * 与字幕内容毫无关系。但路径与哈希都没变，于是 `needsRecheck` 恒返回 false，
+   * 这 46 条**永远不会被重检**（不只是"7 天后"，是永远）。我把它 checked_at 归零
+   * 也没用——本函数根本不看 checked_at，扫出来 20 条全是"跳过"（`检查 0 / 跳过 20`）。
+   *
+   * 与上面第 3 条同一套论证：把"无从判定"当成"已经判定过"会让一次 I/O 故障把某条
+   * 字幕永久钉死在"无法验证"上。`aligned` / `shifted` 是有信息的结论，仍然只看哈希；
+   * 只有 `unverifiable` 走时间窗。
    */
-  needsRecheck(itemId: string, subtitlePath: string, subtitleHash: string | null): boolean {
+  needsRecheck(itemId: string, subtitlePath: string, subtitleHash: string | null, now: number = Date.now()): boolean {
     const row = this.getVerifyResult(itemId)
     if (row === null) return true
     if (row.subtitle_path !== subtitlePath) return true
     if (row.subtitle_hash === null || subtitleHash === null) return true
+    // unverifiable = 无从判定：内容没变也允许冷却窗后重检，否则一次环境故障就永久钉死。
+    if (row.verdict === 'unverifiable') {
+      return now - Number(row.checked_at ?? 0) >= VERIFY_RECHECK_UNVERIFIABLE_MS
+    }
     return row.subtitle_hash !== subtitleHash
   }
 

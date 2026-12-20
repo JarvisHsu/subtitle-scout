@@ -497,10 +497,10 @@ describe('ScoutDaemonV2 · R-F10 事件发布（端到端走 run()）', () => {
     }))
     await runOneInspection(daemon)
 
-    const frameTarget = got
+    const frameTarget = (got
       .filter((e) => e.type === 'progress' && Array.isArray(e.data?.targets))
       .at(-1)!
-      .data!.targets![0] as { key: string; state: string; detail?: any }
+      .data!.targets as Array<{ key: string; state: string; detail?: any }>)[0]
 
     expect(frameTarget, '覆盖格必须有一格').toBeDefined()
     expect(frameTarget.key).toBe('s1e1')
@@ -519,7 +519,7 @@ describe('ScoutDaemonV2 · R-F10 事件发布（端到端走 run()）', () => {
     const stepFrames = got.filter((e) => e.type === 'progress' && e.workbench === 'subtitle' && e.data?.step)
     expect(stepFrames.length, '至少要有 search_source 与 download_candidate 两条桥接帧').toBeGreaterThanOrEqual(2)
     for (const f of stepFrames) {
-      const tg = f.data!.targets![0] as { detail?: any }
+      const tg = (f.data!.targets as Array<{ detail?: any }>)[0]
       expect(tg.detail, `帧 ${String(f.data!.step)} 必须带 detail`).toBeDefined()
       expect(tg.detail.step).toBe(f.data!.step)
     }

@@ -424,6 +424,43 @@ export function computeMediaReadable(
   return aggregateMediaReadable(buildRootHealth(rows, now))
 }
 
+/**
+ * G-26（2026-12-10）：给 `/api/v2/ready` 的 503 补一条**可操作**的人类可读原因。
+ *
+ * 为什么需要：`failingRoots[].lastError` 是**症状**（"扫出 0 个媒体文件"），
+ * 排障的人看到它还得自己推断上游出了什么事。目标里明确要求
+ * "cookie 到期这类上游过期要能在 ready 探针上体现并给出明确的人类可读原因"。
+ *
+ * 这里把 `last_error` 里的**已知特征串**翻成"下一步该查什么"，只做映射、不编造：
+ * 认不出的原样透出 first lastError，绝不假装知道。
+ */
+export function buildReadinessHint(
+  failing: ReadonlyArray<{ path: string; lastError: string | null }>,
+): string | null {
+  if (failing.length === 0) return null
+  const texts = failing.map((r) => r.lastError ?? '')
+  const has = (needle: RegExp) => texts.some((t) => needle.test(t))
+  // ENOTCONN / "Transport endpoint is not connected" = FUSE 挂载已断开（G-18 实测确认）
+  if (has(/ENOTCONN|Transport endpoint is not connected/i)) {
+    return '媒体挂载已断开（FUSE ENOTCONN）：检查 rclone-quark 服务与 /mnt/quark，'
+      + '看门狗（mount-watchdog.timer）会自动按「先停消费者→卸挂载→起 rclone→起消费者」修复'
+  }
+  // 401/403/unauthorized/会话/cookie = 上游会话或凭据过期
+  if (has(/40[13]|unauthor|forbidden|session|cookie|token/i)) {
+    return '上游会话或凭据失效（alist/夸克）：可能是 cookie 到期，'
+      + '需要更新 alist 的 Quark 存储凭据后重建挂载'
+  }
+  if (has(/0 个媒体文件|no media files/i)) {
+    return '媒体根目录扫出 0 个文件：通常是挂载为空或上游不可用'
+      + '（也可能是权限/路径变更），先确认 rclone 能列出 /mnt/quark'
+  }
+  if (has(/ENOENT|not exist/i)) {
+    return '媒体根目录不存在：确认挂载点与根配置是否一致'
+  }
+  // 认不出的不许编：原样透出第一条错误，让排障的人自己判断
+  return failing[0].lastError ?? `媒体根不可读：${failing[0].path}`
+}
+
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
@@ -704,7 +741,13 @@ export function startDashboard(opts: DashboardOpts): Promise<Server> {
             .filter((r) => r.ok === false)
             .map((r) => ({ path: r.path, lastError: r.lastError }))
           res.writeHead(mediaReadable === false ? 503 : 200, JSON_CT)
-          res.end(JSON.stringify({ ready: mediaReadable !== false, mediaReadable, failingRoots }))
+          res.end(JSON.stringify({
+            ready: mediaReadable !== false,
+            mediaReadable,
+            failingRoots,
+            // G-26：不可读时给一条能照着做的原因；可读时为 null（不制造噪音）。
+            hint: mediaReadable === false ? buildReadinessHint(failingRoots) : null,
+          }))
           return
         }
 

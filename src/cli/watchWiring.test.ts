@@ -12,7 +12,7 @@
 // 它本身已于第 7 步 B 组随 src/v2/daemon.ts 删除——详见那条用例自己的注释）。
 import { describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV } from './watchWiring.js'
+import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_SWEEP_EVERY_MIN_ENV, ROOT_PROBE_DEEP_EVERY_MIN_ENV } from './watchWiring.js'
 // 翻译工作台 jobId 的唯一构造入口（GC 炸弹修复）：不在测试里复述目录名格式，理由同 subtitleJobId。
 import { translateJobId } from '../v2/ownIds.js'
 import { openDb } from '../v2/db.js'
@@ -406,6 +406,22 @@ describe('S-11 字幕时间轴校验开关（envFlag + 默认关闭）', () => {
     }
   })
 
+  it('🔴 G-6：VERIFY_SWEEP_EVERY_MIN 覆盖巡检间隔；缺省/非法/≤0 一律回落 undefined', () => {
+    // 铺量期需要把 1h 闸压到分钟级（225 条积压按 15 分钟 ≈ 2.8 小时，按 1h 是 11 小时），
+    // 稳态又要能调回去，且不重编。非法值必须回落而不是变成 0——0 会让每一拍都踢一轮。
+    vi.stubEnv(VERIFY_SWEEP_EVERY_MIN_ENV, '5')
+    expect(buildDaemonV2Deps(mkArgs().args as any).verifySweepEveryMs?.()).toBe(5 * 60_000)
+
+    for (const bad of ['', '  ', '0', '-3', 'abc']) {
+      vi.stubEnv(VERIFY_SWEEP_EVERY_MIN_ENV, bad)
+      expect(buildDaemonV2Deps(mkArgs().args as any).verifySweepEveryMs?.(), `bad=${JSON.stringify(bad)}`)
+        .toBeUndefined()
+    }
+
+    vi.stubEnv(VERIFY_SWEEP_EVERY_MIN_ENV, undefined as unknown as string)
+    expect(buildDaemonV2Deps(mkArgs().args as any).verifySweepEveryMs?.()).toBeUndefined()
+  })
+
   it('env 未设 → 两个开关都关（默认不开昂贵 I/O）', () => {
     vi.stubEnv(VERIFY_SWEEP_ENABLED_ENV, undefined as unknown as string)
     vi.stubEnv(VERIFY_SKIP_EMBEDDED_TIER_ENV, undefined as unknown as string)
@@ -424,5 +440,21 @@ describe('S-11 字幕时间轴校验开关（envFlag + 默认关闭）', () => {
     expect(deps.verifySweepEnabled?.()).toBe(true)
     expect(deps.verifySkipEmbeddedTier?.()).toBe(true)
     vi.unstubAllEnvs()
+  })
+})
+
+describe('G-38: ROOT_PROBE_DEEP_EVERY_MIN 解析', () => {
+  const mk = () => buildDaemonV2Deps(mkArgs().args as any)
+  it('不设 / 空 / 非法 / ≤0 → undefined（由 daemon 回落 30 分钟）', () => {
+    for (const v of [undefined, '', '  ', 'abc', '0', '-5']) {
+      if (v === undefined) delete process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV]
+      else process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV] = v
+      expect((mk() as any).rootProbeDeepEveryMs()).toBeUndefined()
+    }
+  })
+  it('合法分钟数 → 毫秒', () => {
+    process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV] = '10'
+    expect((mk() as any).rootProbeDeepEveryMs()).toBe(600_000)
+    delete process.env[ROOT_PROBE_DEEP_EVERY_MIN_ENV]
   })
 })

@@ -106,8 +106,33 @@ export const VERIFY_SWEEP_BUDGET_MS = 8 * 60_000
  *
  * 为什么不干脆 15 分钟：新装字幕的检测延迟不是瓶颈（find-subtitle 装完，下一轮自然捡到），
  * 而 1h 已经让铺量期从 14 天压到半天。再缩短只增加稳态空转，不改善用户可见的任何东西。
+ *
+ * ── 🔴 G-6（2026-12-10）：上面那段"再缩短没有收益"的论证，被生产实测推翻了 ────────
+ * 实测数据（2026-12-10 01:00）：积压 **225 个 covered 条目未校验**，按 1h × 20 条要
+ * **11 小时**才能铺完；而单轮 20 条的**真实耗时是十几秒**（日志：`检查 20 / 跳过 0` 在
+ * 一个维护拍内完成）——所谓"稳态空转成本"在这个量级上根本不构成理由。
+ * 更明显的是：每次重启进程 `lastAt` 归零都会立刻跑一轮，说明这道闸想防的东西并不存在。
+ *
+ * 因此默认值改为 15 分钟（225 条 ≈ 2.8 小时铺完，而不是 11 小时），并允许用
+ * env `VERIFY_SWEEP_EVERY_MIN` 覆盖——运维要临时停掉节流做一次全量铺，不必改代码重编。
  */
-export const VERIFY_SWEEP_EVERY_MS = 1 * 3_600_000
+export const VERIFY_SWEEP_EVERY_MS = 15 * 60_000
+/** G-17：连续失败多少条就判定"媒体链路不可用"并中止本轮。
+ *
+ *  取 3：单条坏字幕很常见（编码怪异、空文件、真没 cue），不足以指向链路故障；
+ *  而"连续 3 条全部抛异常、且本轮一条都没成功"在生产上只有一种成因——那一刻整个挂载读不了。
+ *  实测依据（2026-12-10 20:01:39.079~.085Z）：13 条失败全部落在 6 毫秒内，
+ *  这不是 13 个字幕各自坏了，是同一次挂载抖动。 */
+export const CONSECUTIVE_FAILURE_ABORT = 3
+
+/**
+ * G-24：`ENOTCONN` 是「挂载已断开」的**直接证据**，命中即中止本轮，不看本轮有没有成功过。
+ *
+ * 为什么 G-17 的"零成功"前提不够：生产实测（2026-12-10 06:18）出现过 `检查 2 / 失败 18`（90%），
+ * 中途偶然成功一条就让"连续 3 条且零成功"失效，于是一整轮窗口仍被烧在已经断开的挂载上。
+ * ENOTCONN 本身就是链路没了的证据，不需要再靠"连续零成功"去推断。
+ */
+const ENOTCONN_RE = /ENOTCONN/
 
 /**
  * 单条目超时。超时按"这条检测失败"处理（记 log、继续下一条），不写库——
@@ -352,6 +377,8 @@ export interface VerifySweepResult {
   failed: number
   /** 因墙钟预算耗尽而没被开工的条数。 */
   budgetSkipped: number
+  /** G-17：本轮是否因"连续失败且零成功"被判定为媒体链路不可用而提前中止。 */
+  abortedByMediaChain?: boolean
 }
 
 /** 给一个 promise 套超时。超时**不取消**底层工作（extractEmbeddedSubtitle 不收 AbortSignal），
@@ -379,6 +406,8 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
   const budgetMs = deps.budgetMs ?? VERIFY_SWEEP_BUDGET_MS
   const itemTimeoutMs = deps.itemTimeoutMs ?? VERIFY_SWEEP_ITEM_TIMEOUT_MS
   const result: VerifySweepResult = { checked: 0, skipped: 0, failed: 0, budgetSkipped: 0 }
+  // G-17：连续失败计数（成功一条即清零）。见下面 catch 分支的论证。
+  let consecutiveFailures = 0
 
   // v2 候选查询（注入 resolveSidecar 即启用）。不注入时保持旧行为，见 VerifySweepDeps 的说明。
   const nowAt = deps.now()
@@ -416,9 +445,41 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
       // 失败不阻塞：记一行继续下一条。刻意**不落库**——超时/异常意味着我们不知道结论，
       // 写一行假的 unverifiable 会让 needsRecheck 认为"检过了"，从此再也不重试。
       result.failed++
+      consecutiveFailures++
       const msg = error instanceof Error ? error.message : String(error)
       deps.log(`verify sweep: item ${c.itemId} 检测失败（隔离，继续下一条）：${msg}`)
+      // G-17（2026-12-10）：**连续失败 = 媒体链路整体不可用，不是逐条的问题**。
+      // 生产实测（20:01:39.079~.085Z）：13 条失败全部落在 6 毫秒内，说明那一刻整个挂载读不了
+      // （rclone 抖动/FUSE 短暂不可用），而不是 13 个字幕各自坏了。
+      // 没有这道闸时，sweep 会在挂载故障期间把整批条目挨个烧成 failed（虽然不落库，
+      // 但白白耗掉本轮窗口，且日志被 13 行同样的噪音刷满）。连续 3 条失败就中止，
+      // 给一条能看懂的原因，把窗口留给下次挂载恢复后。
+      if (ENOTCONN_RE.test(msg)) {
+        // G-24（2026-12-10）：**ENOTCONN 立即中止，不看本轮有没有成功过**。
+        // G-18 实测确认：`ENOTCONN` = "Transport endpoint is not connected" = 挂载已断，
+        // 一个 6 毫秒窗口里能连出 13 条同型失败。G-17 的"零成功"前提在这种情况下太严——
+        // 生产实测（06:18）出现过 `检查 2 / 失败 18`（90%），因为中途偶然成功一条就不中止，
+        // 于是一整轮窗口被烧在断开的挂载上。ENOTCONN 本身就是"链路没了"的直接证据，
+        // 不需要再靠"连续零成功"去推断。
+        deps.log(
+          `verify sweep: 遇到 ENOTCONN（挂载已断开）→ 立即中止本轮`
+          + `（已在 ${result.checked} 条成功 / ${result.failed} 条失败之后，`
+          + `剩余 ${candidates.length - index - 1} 条留给下一轮）`,
+        )
+        result.abortedByMediaChain = true
+        break
+      }
+      if (result.checked === 0 && consecutiveFailures >= CONSECUTIVE_FAILURE_ABORT) {
+        deps.log(
+          `verify sweep: 连续 ${consecutiveFailures} 条失败且本轮尚未成功任何一条`
+          + ` → 判定媒体链路当前不可用，中止本轮（剩余 ${candidates.length - index - 1} 条留给下一轮）`,
+        )
+        result.abortedByMediaChain = true
+        break
+      }
+      continue
     }
+    consecutiveFailures = 0
   }
 
   return result

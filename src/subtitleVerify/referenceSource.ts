@@ -129,7 +129,10 @@ export interface FindReferenceSourceOpts {
   ) => Promise<string | null>
   readDir?: (dir: string) => Promise<string[]>
   /** 读 + 解码合成一步：调用方只关心"拿到可解析的文本"，编码探测是实现内部的事。
-   *  默认实现走 readFileSync + decodeToUtf8（字幕编码五花八门：GBK/BIG5/UTF-16，
+   *  默认实现是 `subtitleSpans.readSubtitleText`：**异步** + 20s 超时（G-20，2026-12-10）。
+ *  历史上它曾是同步的 `readFileSync`，那条注释留在本文档里会误导人——同步读 FUSE
+ *  没有超时，一个卡住的读会冻死整个事件循环（生产实测 ready 变 000 的根因）。
+ *  字幕编码五花八门：GBK/BIG5/UTF-16，
    *  朴素按 utf-8 读会把合法中文变成乱码，解析出 0 条 cue 而误判"无参考源"）。
    *  任何失败（不存在/无权限/解不出）返回 null，不抛。 */
   readSubtitleText?: (path: string) => Promise<string | null>
@@ -318,10 +321,42 @@ async function tryEmbedded(
  * 发布组编号），误判会把同一集的字幕排除掉，比放过别集更糟。
  */
 function episodeCodeOf(name: string): string | null {
+
   const m = /(?<![0-9])s(\d{1,3})[\s._-]*e(\d{1,4})(?![0-9])/i.exec(name)
     ?? /(?<![0-9])(\d{1,2})x(\d{1,3})(?![0-9])/i.exec(name)
   if (m === null) return null
   return `s${Number(m[1])}e${Number(m[2])}`
+}
+
+/**
+ * G-41：**中文集名** `第N集` / `第N话` / `第N話` 的集号。
+ *
+ * 为什么不加进 `core/episode.ts` 的 matchesEpisodeCode：那里**刻意**不支持中文"第N集"，
+ * 文档写明理由是"分季语义不明确（第5集可能是第几季的第5集）"。
+ * 那条理由针对的是**跨季候选池**；而 ② 同目录层的两个文件本来就同季，季节歧义不存在。
+ * 所以按目录内规则单独处理，不去动共享口径。
+ *
+ * 生产实测（2026-12-13 22:59）：97 条灰区里 85 条是这种命名
+ * （`第2集 人间地狱.zh-Hans.srt` 被当成别的集的参考），低分因此产生。
+ */
+function cnEpisodeOf(name: string): number | null {
+  const m = /第\s*0*(\d{1,4})\s*[集话話]/.exec(name)
+  return m === null ? null : Number(m[1])
+}
+
+/**
+ * G-40：**纯数字命名**的集号（`05.zh-Hans.ass` / `05.srt` → 5）。
+ *
+ * 只认"数字 + 可选语言标签 + 扩展名"这一种形态，宁窄不宽：
+ * - `05.zh-Hans.ass` → 5 ✓
+ * - `05.srt`         → 5 ✓
+ * - `24.S01E01.mkv`  → null（尾巴不是单一语言标签，避免把剧名 "24" 误当集号）
+ * - `1917.2019.mkv`  → null（同上）
+ * - `2026.12.12.第10期上.mkv` → null（点太多）
+ */
+function bareEpisodeNoOf(name: string): number | null {
+  const m = /^0*(\d{1,3})\.(?:[a-z]{2,3}(?:-[a-z]{2,4})?\.)?[a-z0-9]{2,4}$/i.exec(name)
+  return m === null ? null : Number(m[1])
 }
 
 /** ② 同目录其他字幕文件。返回命中的候选，或 null。 */
@@ -358,7 +393,7 @@ async function trySibling(
     (SIBLING_SUBTITLE_EXTS as readonly string[]).includes(extname(name).toLowerCase())
 
   let rejectedByEpisode = 0
-  const candidatePaths = entries
+  let candidatePaths = entries
     .filter(extOk)
     .filter((name) => {
       if (ourEpisodeCode === null) return true
@@ -368,6 +403,52 @@ async function trySibling(
     })
     .map((name) => join(dir, name))
     .filter((path) => resolve(path) !== ourResolved)
+
+  // G-41（2026-12-13）：**中文集名目录**的集号闸。
+  //
+  // 位置在 G-40 之前：中文"第N集"是**显式**集号，比裸数字强，优先按它过滤。
+  // 与 G-40 的关键差别：**过滤到空时不回退** —— 宁可判"无参考源"，
+  // 也不能拿别集的字幕当参考（那会产出一个看似有据、实则错误的分数）。
+  // 这与 core/episode.ts 收窄记法时记录的同一条教训一致：认领错集的代价远大于漏检。
+  {
+    const ourCn = cnEpisodeOf(basename(ourResolved))
+    if (ourCn !== null) {
+      const sameCn = candidatePaths.filter((p2) => cnEpisodeOf(basename(p2)) === ourCn)
+      if (sameCn.length === 0) {
+        return { hit: null, note: `no sibling subtitle for the same episode (第${ourCn}集, CN naming)` }
+      }
+      rejectedByEpisode += candidatePaths.length - sameCn.length
+      candidatePaths = sameCn
+    }
+  }
+
+  // G-40（2026-12-13）：集号闸失效时，用**纯数字命名**再兜一层。
+  //
+  // ⚠️ 归因更正（22:59 重检抽样）：97 条灰区里真正是"纯数字命名"的只是少数；
+  //    那 85 条是 `第2集 人间地狱.zh-Hans.srt` 这种**中文集名**，由 G-41 单独处理。
+  //    本规则仍然有效（形如 `05.zh-Hans.ass` 的目录确实存在），只是不是那 85 条的原因。
+  // 生产实测：某剧整季平铺，字幕/视频都叫 `01.zh-Hans.ass` / `05.mp4` 这种**纯数字**，
+  // `episodeCodeOf` 解析不出 SxxExx ⇒ ourEpisodeCode===null ⇒ 集号闸整体失效
+  // ⇒ 候选里混进别集的字幕，逐字节比对上必然低分。
+  // 结果：97 条灰区记录里 **85 条**都落在这种目录（Season 01: 50、Season 02: 35），
+  // detail 里能看到参考源是 `05.zh-Hans.ass` 而待检文件是别的集。
+  //
+  // 兜底规则（保守，且有回退）：
+  //  · 只在我们自己的文件名是"纯数字+语言/扩展名"形态时启用；
+  //  · 只保留**数字相同**的候选；
+  //  · **若过滤后一个不剩，就放弃本规则回退到原候选集** —— 宁可多试几个，也不能把候选清零。
+  // 正则刻意很窄：`05.zh-Hans.ass` / `05.srt` 命中；`24.S01E01.mkv`、`1917.2019.mkv` 不命中
+  // （它们的尾巴不是单一的语言标签/扩展名）。
+  if (ourEpisodeCode === null) {
+    const ourBare = bareEpisodeNoOf(basename(ourResolved))
+    if (ourBare !== null) {
+      const same = candidatePaths.filter((p) => bareEpisodeNoOf(basename(p)) === ourBare)
+      if (same.length > 0 && same.length < candidatePaths.length) {
+        rejectedByEpisode += candidatePaths.length - same.length
+        candidatePaths = same
+      }
+    }
+  }
 
   if (candidatePaths.length === 0) {
     const why = rejectedByEpisode > 0
@@ -379,7 +460,21 @@ async function trySibling(
   const candidates: Candidate[] = []
   let unreadable = 0
   let unparsable = 0
-  for (const path of candidatePaths) {
+  // G-34（2026-12-10）：**候选数上限**。
+  //
+  // 生产实测：某剧整季 12 集平铺在一个目录，字幕命名是 `01.zh-Hans.ass` 这种**不含集号**的形式
+  // → `episodeCodeOf` 解析出 null → 集号闸整体失效（那段代码的注释已说明"解析不出时退回原行为"）
+  // → 12 个候选全部被逐个 `readSubtitleText`。
+  // 而单次读失败现在要等 20 秒（G-20 的超时），两三个读不动就吃满 90s 的 item 超时，
+  // 于是**该目录下每一集都超时**（生产上 4469/4471/4472/4473/4478 全部 90s）。
+  //
+  // 参考源是"尽力而为"的查找：候选再多，只要前几个里没有能用的，
+  // 后面的也不值得把主流程的时间耗光。取 4 是一个保守上限——
+  // 同集多语种字幕通常 1~3 个，4 已覆盖正常场景。
+  const MAX_SIBLING_CANDIDATES = 4
+  const limited = candidatePaths.slice(0, MAX_SIBLING_CANDIDATES)
+  const droppedCandidates = candidatePaths.length - limited.length
+  for (const path of limited) {
     let text: string | null
     try {
       text = await readSubtitleText(path)
@@ -398,6 +493,8 @@ async function trySibling(
   const notes: string[] = []
   if (unreadable > 0) notes.push(`${unreadable} unreadable`)
   if (unparsable > 0) notes.push(`${unparsable} unparsable`)
+  // G-34：把"被上限挡掉的候选数"记进 detail，排障时能看出参考源是否根本没找全
+  if (droppedCandidates > 0) notes.push(`${droppedCandidates} candidates skipped by cap`)
 
   const best = pickClosest(candidates, targetCueCount)
   if (best === null) {

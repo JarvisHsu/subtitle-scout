@@ -529,8 +529,10 @@ describe('GET /api/v2/health（Task ⑤）', () => {
     // 而 `startupPhase` 与 queue 毫无关系（它是 daemon 自身的状态读数，不来自任何队列）。
     // 放在这里而不是别处，是因为回执那条路（`/library/inspect`）要求用户先点一次才看得见阶段，
     // 而"还在启动"恰恰是点之前就该知道的事。
+    // 2026-12-08（R6）加了 `mediaReadable`：健康检查判"媒体根现在读不读得到"的读数
+    // （防 INC-5 那种挂载断了 9 天还是 healthy）。同上，是**有意识的新增**，与 queue 无关。
     expect(Object.keys(body).sort()).toEqual(
-      ['currents', 'engineEnabled', 'inspectIntervalMs', 'lastInspectAt', 'nextInspectAt', 'roots', 'setupSatisfied', 'stalledJobs',
+      ['currents', 'engineEnabled', 'inspectIntervalMs', 'lastInspectAt', 'mediaReadable', 'nextInspectAt', 'roots', 'setupSatisfied', 'stalledJobs',
        'startupPhase', 'subtitleGaps', 'unidentified', 'workPermitted'],
     )
     expect('queue' in body).toBe(false)

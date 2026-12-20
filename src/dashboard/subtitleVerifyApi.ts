@@ -278,13 +278,19 @@ export interface CorrectOpts {
  * shiftTiming 那边的指纹守卫已经能兜住"文件真的被写坏"，但它只能给出一句拒绝；
  * 这一层要做的是**不让用户走到那一步**，并给出正确的下一步。
  *
- * 判据直接复用 `repo.needsRecheck`（路径 + 内容哈希，subtitleVerifyRepo.ts:113-119）——
- * 那是既有的、唯一的"结论是否作废"真相来源，不在这里发明第二套。哈希算不出（文件被删/
- * 无权限）时 needsRecheck 保守判 true，同样拦下：对一个读不动的文件动写扳手没有意义。
+ * 判据是"路径 + 内容哈希"（与 `repo.needsRecheck` 的前三条一致）：`row` 就是 `locate()`
+ * 刚从库里取出的那一行，`row === null`、路径漂移在这里不可能，只剩两侧哈希。哈希算不出
+ * （文件被删/无权限）时保守判 true，同样拦下：对一个读不动的文件动写扳手没有意义。
+ *
+ * ⚠️ 不能直接调 `repo.needsRecheck`：G-2（2026-12-10）给它加了「`unverifiable` 冷却窗
+ * 到期即需重检」——那是"这行结论该重新检测了"，不是"文件被换过、撤销会毁掉新字幕"。
+ * 把时间窗当陈旧会把 `unverifiable` 的撤销误拒成 409，而撤销的前置本应只有"有备份"，
+ * 与当前结论无关（subtitleVerifyRepo 的 G-2 改动只对 needsRecheck 的调用方生效）。
  */
 async function isRecordStale(deps: SubtitleWriteDeps, row: SubtitleVerifyRow): Promise<boolean> {
   const hash = await deps.hashSubtitle(row.subtitle_path)
-  return deps.repo.needsRecheck(row.item_id, row.subtitle_path, hash)
+  if (row.subtitle_hash === null || hash === null) return true
+  return row.subtitle_hash !== hash
 }
 
 /** 结论已作废时的统一回执。**如实说明"文件已被换过"并要求重新检测**，

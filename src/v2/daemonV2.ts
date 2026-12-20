@@ -119,10 +119,22 @@ const TRACE_PRUNE_EVERY_MS = 24 * 60 * 60 * 1000
  *  目录是 115 网盘的 rclone FUSE 挂载（stat 代价放大约 46 倍）。几万文件全量复核就是把"本该
  *  秒级的机械扫描"变成跑一整天，期间删除清理与识别/字幕工作台全被堵在后面。 */
 const SUB_RECHECK_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000
-/** R11：扫描发现新文件后自动踢巡检的最小间隔。
- *  30 分钟的依据：比它更短会自激（巡检本身改库 → 库变更探测踢扫描 → 扫描又踢巡检），
- *  比它更长则退回"新片要等很久"的老问题。它只影响**自动**触发；手动入口不受此限。 */
-const AUTO_INSPECT_MIN_GAP_MS = 30 * 60_000
+/** R11：扫描发现磁盘变化后自动踢巡检的最小间隔。
+ *
+ *  30 → **5 分钟**（2026-12-10，G-9）。原注释说"比它更短会自激（巡检本身改库 →
+ *  库变更探测踢扫描 → 扫描又踢巡检）"，但**代码事实与该论证不符**：`upserted++` 只出现在
+ *  "新增 or 指纹变化"的分支里，指纹没变的文件在 upsert 之前就 `continue` 了。
+ *  即 `upserted > 0` **本来就等价于"磁盘上真的变了"**，巡检改库（改 sub_status /
+ *  updated_at / sub_attempt）不会让它 +1 ⇒ 不存在那条自激回路。
+ *
+ *  生产侧也印证：这条日志只在 `距上次 191min` 那种真磁盘变化时出现过一次，从未见连发。
+ *
+ *  收益：最短"新片入网盘 → 开始找字幕"的等待从 30 分钟降到 5 分钟。
+ *  目标 A 要求在 30 分钟内装上字幕，30 分钟的节流本身就能把预算吃光。
+ *
+ *  ⚠️ 回滚判据：若上线后 `scan: 新文件 … → 立即请求巡检` 每 5 分钟连发一次，
+ *  说明上述论证在某条路径上不成立 → 立刻调回 30 分钟，并查是哪条路径在改指纹。 */
+const AUTO_INSPECT_MIN_GAP_MS = 5 * 60_000
 /** D17 回填 pass 的每批上限（spec §4 第 3 步前置迁移 2 明写 200）。
  *
  *  这是**硬上限而不是调优参数**：生产有个守备目录是 115 网盘的 rclone FUSE 挂载，单文件
@@ -130,6 +142,10 @@ const AUTO_INSPECT_MIN_GAP_MS = 30 * 60_000
  *  期间删除清理、识别、字幕三条主路全被堵在后面——而回填只是让存量行**重新被 judge 看一眼**，
  *  晚一天完成没有任何实质损失。剩余行留 NULL，下次启动继续，靠谓词自然收敛、不丢活。 */
 const BACKFILL_BATCH_SIZE = 200
+/** G-14：boot 回填的单次墙钟预算（见 DaemonV2Deps.backfillBudgetMs 的论证）。
+ *  取 5 分钟：够处理掉绝大多数正常探针（实测云盘单条 12-16s，5 分钟≈20-25 条），
+ *  又不会让一次启动变成数小时的重 I/O。剩余行留在 `embedded_langs IS NULL` 里下次继续。 */
+const BACKFILL_BUDGET_MS = 5 * 60_000
 
 /** C46：R8 两道闸门的**当场重试**退避阶梯（毫秒），长度即重试次数。
  *
@@ -276,6 +292,35 @@ export interface DaemonV2Deps {
    *  rclone WebDAV 的单文件 ffprobe 是 12-16s（~12s 是 CDN 延迟地板，串行不可优化），
    *  并发才买得到吞吐；而 CIFS NAS 上探针只 1.09s，高并发只是白白放大挂载压力。 */
   probeConcurrency?: number
+  /** G-1（2026-12-09）：**单次探针的硬截止**（毫秒，默认 120000）。
+   *
+   *  🔴 为什么必须有：`streamProbe` 里 execFile 的 `timeout` 只能给子进程发信号，
+   *  而**卡在 D 态（不可中断 I/O）的子进程杀不掉**。生产实测：夸克 FUSE 上三个 ffprobe
+   *  在 `wchan=request_wait_answer` 里挂了 12–20 分钟，daemon 同步 await 它们，
+   *  整个主循环停摆（CPU 0%、日志 25 分钟一行不打、维护拍/校验/巡检全部饿死）。
+   *  execFile 的 timeout 到期只发出 SIGTERM，进程还在 D 态 → 回调永远不来。
+   *
+   *  所以在这一层再加一道**Promise 截止**：到点按"不可用"处理（返回 null），
+   *  让扫描照常结束。泄漏的子进程由 rclone 的 `--timeout 60s` 兜底——
+   *  底层读操作报错返回后，子进程自己退出（rclone 已加该参数）。
+   *  测试用小值注入即可，不必等两分钟。 */
+  probeDeadlineMs?: number
+
+  /** G-14（2026-12-10）：boot 回填 embedded_langs 的**墙钟预算**（毫秒，默认 5 分钟）。
+   *
+   *  为什么必须有：一次回填最多 200 行，单行探针可达 probeDeadlineMs(120s)、并发 2
+   *  ⇒ 最坏 200/2×120s ≈ **3.3 小时连续重 I/O**，而且**每次容器启动都重来**（探不到的行
+   *  永远是 NULL）。生产实测（2026-12-10 03:05/03:09）容器正是在启动回填期间反复 ready=000、
+   *  mount namespace 被搞坏。有预算才有界：超预算的行不探不写、保持 NULL，下次启动继续。 */
+  backfillBudgetMs?: number
+
+  /** G-38（2026-12-13）：根目录**深探测**间隔（毫秒）。默认 30 分钟。
+   *
+   *  为什么可配：生产实测"落盘→扫描发现"独占 19~28 分钟（深探测 ≤3 层、间隔 30 分钟），
+   *  这一项就能顶满 30 分钟 SLA 预算。但深探测很贵（冷缓存 102s / 107 个目录），
+   *  所以先在**生产中量**，量出来再调值——而不是改常量重新构建。
+   *  注入点在 watchWiring，env 名 ROOT_PROBE_DEEP_EVERY_MIN。 */
+  rootProbeDeepEveryMs?: () => number | undefined
   /** R24：字幕存在性探针。测试用注入点——测试要能数 stat 调用次数才能守住"未到点的文件
    *  一次 stat 都不许发"这条性能红线（115 FUSE 上全量复核是几万文件 × 60 次 stat）。 */
   fileExists?: (path: string) => boolean
@@ -431,6 +476,13 @@ export interface DaemonV2Deps {
    */
   verifySkipEmbeddedTier?: () => boolean
 
+  /** G-6（2026-12-10）：校验巡检的**时间门**（毫秒）。省略 → VERIFY_SWEEP_EVERY_MS（15 分钟）。
+   *
+   *  为什么做成注入点：生产实测 225 个 covered 条目待校验，1h 闸要 11 小时才铺完，而单轮
+   *  20 条只花十几秒。铺量期希望能压到分钟级、稳态又能调回去，且不必改代码重编——
+   *  故由 cli 侧从 env `VERIFY_SWEEP_EVERY_MIN` 读，缺省/非法值一律回落到默认常量。 */
+  verifySweepEveryMs?: () => number | undefined
+
   /** R-F10：SSE 推送通道的事件出口。**只发"对用户有必要"的 4 类**——发布点清单与逐条判据
    *  The dashboard wiring lives in cli/watchWiring.ts.
    *
@@ -527,6 +579,31 @@ export class ScoutDaemonV2 {
    *  会变成两轮——那条不变量是加根 UI 的猴子动作防线，不许被这个新特性悄悄改掉。
    *  `runInspectionInner` 读一次即清；`already_running` 时不置位（见置位处的论证）。 */
   private skipScanForNextInspect = false
+
+  /** G-37（2026-12-13）：**巡检进行中收到「扫描发现新文件」时，排队一轮**，而不是丢弃。
+   *
+   *  ── 为什么必须加这个标志（有生产证据，不是推测）────────────────────────────
+   *  2026-12-12 两个真实样本的端到端时延分别是 **42.6 分钟**与 **44.1 分钟**，
+   *  而「找字幕 → 装盘」只用了 **1 分钟**。分阶段归因：
+   *  ```
+   *  Thunderbolts   发现 13:36:31 → 识别 14:19:13（空转 43min）→ 装盘 14:20:38
+   *  Mosquito Bowl  发现 07:22:41 → 字幕 08:04:18（空转 42min）→ 装盘 08:05:17
+   *  ```
+   *  日志里对应的那一行是：
+   *  `scan: 新文件 1 行 → 立即请求巡检（距上次 360min，already_running）`
+   *  —— `requestInspect()` 在 `inspecting` 时**返回 already_running 且不排队**，
+   *  于是这次「新文件」请求被直接丢弃，那个文件只能等下一轮自然巡检（闸 360min）。
+   *
+   *  ── 为什么不改 requestInspect 本身 ────────────────────────────────────────
+   *  `already_running` 不排队是**刻意的**：HTTP 端点暴露"用户点一下按钮就烧一轮 LLM"，
+   *  猴子动作能连点出好几轮（见 requestInspect 与 requestScan 的排比论证）。
+   *  那条防线针对的是**人的重复请求**；而"扫描发现新文件"是机器产生的一次性事实，
+   *  且它自己已经有 `AUTO_INSPECT_MIN_GAP_MS` 节流。两者不该共用同一个丢弃策略。
+   *
+   *  ── 为什么是布尔而不是计数器 ─────────────────────────────────────────────
+   *  一轮巡检会处理当时库里的**全部**新文件；排队两轮与排队一轮的结果相同，
+   *  连点多次也只该换来一轮。与 `inspectRequested` / `scanRequested` 同型的幂等保证。 */
+  private inspectAfterRunRequested = false
 
   /** 本进程此刻是否在 `runInspection` 里（含 inspectOnce / 自然巡检 / 手动点火）。
    *  requestInspect 靠它返回 already_running，而不是再排队第二轮。 */
@@ -995,7 +1072,18 @@ export class ScoutDaemonV2 {
           //   生产实测：夸克 FUSE 上一次 readdir 抖动到数秒，深探测 107 个目录跑出
           //   `库变更探测基线用时 368s`，整整 6 分钟主循环被占死 —— dashboard curl 返回 000、
           //   日志一行不打，界面上看起来像服务挂了。改异步 + 并发后不再阻塞事件循环。
-          const deep = Date.now() - this.rootProbeDeepAt > 30 * 60 * 1000
+          // G-38（2026-12-13）：深探测间隔改成**可配**（默认仍 30 分钟）。
+          //
+          // 为什么：生产实测（2026-12-12）两个超 SLA 样本里，"落盘 → 扫描发现"独占
+          // **19 分钟（Mosquito Bowl）与 28 分钟（Thunderbolts）** —— 新文件落在已存在的
+          // 子目录里，浅探测（只看根一级）看不见，只能等深探测（≤3 层）。
+          // 深探测间隔 30 分钟 ⇒ 发现延迟最坏就是 30 分钟，加上 G-37 修好后的 ~1 分钟流水线，
+          // 已经顶满 SLA 预算、没有任何余量。
+          //
+          // 但深探测很贵（代码下方注释记着冷缓存 102s / 107 个目录），不能拍脑袋调短。
+          // 所以做成注入点：先在**生产中量**，量出来再定值，而不是改常量重新构建。
+          const deepEveryMs = this.deps.rootProbeDeepEveryMs?.() ?? 30 * 60 * 1000
+          const deep = Date.now() - this.rootProbeDeepAt > deepEveryMs
           const changed = await this.probeRootsChangedAsync(0)
           if (deep) {
             this.rootProbeDeepAt = Date.now()
@@ -1048,6 +1136,16 @@ export class ScoutDaemonV2 {
             this.inspectRetryAfter = 0
             this.deps.log('巡检完成，歇着等明天')
             this.emit({ type: 'activity', message: '巡检完成，歇着等明天', data: { inspectRound: 'end' } })
+            // G-37：巡检进行中收到过"扫描发现新文件"的请求 → 立刻再跑一轮，
+            // 不等 360min 自然闸。排队一轮足矣（这一轮会处理当时库里的全部新文件）。
+            if (this.inspectAfterRunRequested) {
+              this.inspectAfterRunRequested = false
+              this.inspectRequested = true
+              // 扫描刚刚发生过（新文件就是扫描发现的结果），这一轮不必再全库走一遍 FUSE。
+              this.skipScanForNextInspect = true
+              this.deps.log('巡检进行中收到的新文件请求：已排队，立刻再跑一轮（跳过本轮扫描）')
+              this.wakeIdle?.()
+            }
           } catch (e) {
             const backoff = this.deps.inspectFailureBackoffMs ?? INSPECT_FAILURE_BACKOFF_MS
             this.inspectRetryAfter = now + backoff
@@ -2617,6 +2715,13 @@ export class ScoutDaemonV2 {
         const sinceMs = Date.now() - (typeof last === 'number' ? last : 0)
         if (sinceMs >= AUTO_INSPECT_MIN_GAP_MS) {
           const outcome = this.requestInspect()
+          // G-37：巡检进行中时**排队一轮**，而不是丢弃。
+          // 不改 requestInspect 本身（它的 already_running 不排队是防"用户连点烧 LLM"的刻意设计）；
+          // 只在"扫描发现新文件"这条机器产生的路径上补一个待跑标志。
+          if (outcome === 'already_running') {
+            this.inspectAfterRunRequested = true
+            this.deps.log('scan: 巡检进行中 → 已排队一轮（本轮巡检结束后立刻再跑，不等 360min 闸）')
+          }
           this.deps.log(
             `scan: 新文件 ${upserted} 行 → 立即请求巡检（距上次 ${Math.round(sinceMs / 60_000)}min，${outcome}）`,
           )
@@ -3105,6 +3210,26 @@ export class ScoutDaemonV2 {
    *  逐文件 try/catch + allSettled 语义（mapWithConcurrency 已是 allSettled）：一个损坏文件
    *  或一次网盘超时不许掀翻整轮巡检（ingest 的既有铁律）。失败行留 NULL，天然进入下轮/回填的
    *  重试范围，不需要额外记账。 */
+  /** G-1（2026-12-09）：给探针套一道 **Promise 截止**，避免 D 态子进程把主循环无限期挂住。
+   *  语义：到点按"不可用"返回 null（与 streamProbe 的三态契约一致），**不吞异常**——
+   *  探针抛错仍然冒泡，`failed` 计数照旧。 */
+  private withProbeDeadline<T>(p: Promise<T>, onTimeout: () => void): Promise<T | null> {
+    const ms = this.deps.probeDeadlineMs ?? 120_000
+    return new Promise<T | null>((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        onTimeout()
+        resolve(null)
+      }, ms)
+      p.then(
+        (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v) } },
+        (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e) } },
+      )
+    })
+  }
+
   private async probeNewOrChanged(paths: string[]): Promise<void> {
     const probe = this.deps.probe
     const probeDuration = this.deps.probeDuration
@@ -3129,7 +3254,9 @@ export class ScoutDaemonV2 {
       let langs: string[] | null = null
       let duration: number | null = null
       if (probe) {
-        const tracks = await probe(p)
+        const tracks = await this.withProbeDeadline(probe(p), () => {
+          this.deps.log(`scan: probe 超过 ${this.deps.probeDeadlineMs ?? 120_000}ms 未返回，按"不可用"处理（子进程交 rclone --timeout 兜底退出）: ${p}`)
+        })
         // 剔图形字幕轨（PGS/DVD/DVB/XSub 是位图叠加，没法当文本比对）与无语言标签的轨——
         // 复用 ingest.ts usableEmbeddedLangs 的同一套"图形字幕不算覆盖"裁决。不剔的话
         // judge 规则 2 会把一条读不了的 PGS 中文轨当成"已有内嵌中字"，永久跳过找字幕。
@@ -3138,7 +3265,11 @@ export class ScoutDaemonV2 {
           langs = [...new Set(tracks.filter((t) => !t.isImageBased && t.lang !== null).map((t) => t.lang as string))]
         }
       }
-      if (probeDuration) duration = await probeDuration(p)
+      if (probeDuration) {
+        duration = await this.withProbeDeadline(probeDuration(p), () => {
+          this.deps.log(`scan: probeDuration 超过 ${this.deps.probeDeadlineMs ?? 120_000}ms 未返回，按"不可用"处理: ${p}`)
+        })
+      }
       // 探测失败（null）不写 '[]'、也不覆盖已有值为 NULL——这里 langs/duration 本轮必然是
       // 该文件的最新事实（指纹刚变过，旧值已在 upsert 里被清），直写即可。
       write.run(langs === null ? null : JSON.stringify(langs), duration, Date.now(), p)
@@ -3255,15 +3386,32 @@ export class ScoutDaemonV2 {
 
     this.deps.log(`回填: embedded_langs 存量回填开始（本批 ${rows.length} 行 / 上限 ${BACKFILL_BATCH_SIZE}，D17）`)
     let ok = 0, failed = 0
+    // G-14（2026-12-10）：**墙钟预算**。原来这一批 200 行没有任何时间上限，而云盘上
+    // 单次探针的可达上限是 probeDeadlineMs(120s)、并发 2 ⇒ 最坏 200/2×120s ≈ **3.3 小时的
+    // 连续重 I/O**，而且**每次容器启动都会重来一遍**（探不到的行始终是 NULL）。
+    // 生产实测（03:05/03:09）容器正是在启动回填期间反复 ready=000、把命名空间搞坏。
+    // 预算用完后本批剩余行**不探、不写**（保持 NULL），留到下次启动继续——这是有界退化，
+    // 不是丢工作：`embedded_langs IS NULL` 本就是重试范围。
+    const budgetMs = this.deps.backfillBudgetMs ?? BACKFILL_BUDGET_MS
+    const startedAt = Date.now()
+    let budgetSkipped = 0
 
     const paths = rows.map((r) => r.path)
     const results = await mapWithConcurrency(paths, this.deps.probeConcurrency ?? 2, async (p) => {
+      // 预算只在**开新条目之前**查（软预算，同 verifySweep 的口径）：已在跑的探针不打断。
+      // 用 `>=` 而不是 `>`：预算 0 时应当"一条都不探"（`> 0` 在首条 elapsed=0 时会放行）。
+      if (this.deps.backfillBudgetMs === 0 || Date.now() - startedAt >= budgetMs) {
+        budgetSkipped++
+        return { path: p, wrote: false, skipped: true }
+      }
       // 同一文件的两个探针串行（沿用 probeNewOrChanged / ingest 的既有口径）：并发只在跨文件
       // 那一层买得到吞吐，同文件并发两次 ffprobe 只是把同一份网络读放大一倍。
       let langs: string[] | null = null
       let duration: number | null = null
       if (probe) {
-        const tracks = await probe(p)
+        const tracks = await this.withProbeDeadline(probe(p), () => {
+          this.deps.log(`backfill: probe 超过 ${this.deps.probeDeadlineMs ?? 120_000}ms 未返回，按"不可用"处理: ${p}`)
+        })
         // 剔图形字幕轨与无语言标签的轨，复用 probeNewOrChanged 的同一套裁决（不剔的话 judge
         // 规则 2 会把一条读不了的 PGS 中文轨当成"已有内嵌中字"，永久跳过找字幕）。
         // tracks 为 null（探测不可用）时保持 langs=null，绝不折叠成 []。
@@ -3271,7 +3419,11 @@ export class ScoutDaemonV2 {
           langs = [...new Set(tracks.filter((t) => !t.isImageBased && t.lang !== null).map((t) => t.lang as string))]
         }
       }
-      if (probeDuration) duration = await probeDuration(p)
+      if (probeDuration) {
+        duration = await this.withProbeDeadline(probeDuration(p), () => {
+          this.deps.log(`backfill: probeDuration 超过 ${this.deps.probeDeadlineMs ?? 120_000}ms 未返回，按"不可用"处理: ${p}`)
+        })
+      }
       // langs 仍为 null（探针不可用）时**不写**：写了就等于把这一行从 `embedded_langs IS NULL`
       // 的重试范围里删掉，而我们其实什么也没探到。留着 NULL 下次 boot 再试。
       // 反过来 langs 为 [] 必须写：那是"探过、确认零轨"，不写就是每次启动重探，永不收敛。
@@ -3282,15 +3434,21 @@ export class ScoutDaemonV2 {
 
     for (let i = 0; i < results.length; i++) {
       const r = results[i]
-      if (r.status === 'fulfilled') { if (r.value.wrote) ok++; continue }
+      if (r.status === 'fulfilled') {
+        // 预算跳过的行既不算 ok 也不算 failed：它没探过，行保持 NULL 等下次。
+        if ((r.value as { skipped?: boolean }).skipped) continue
+        if (r.value.wrote) ok++
+        continue
+      }
       failed++
       // 逐个记日志 + 落 last_error：事后排障要能分辨"这片子真没内嵌轨"与"ffprobe 坏了"。
       const reason = `probe: ${String(r.reason).slice(0, 200)}`
       try { markError.run(reason, Date.now(), paths[i]) } catch { /* 记账失败不许拖垮回填 */ }
       this.deps.log(`回填: probe 失败（隔离，留 NULL 待下轮重探）: ${paths[i]}: ${String(r.reason)}`)
     }
-    this.deps.log(`回填: embedded_langs ok=${ok} failed=${failed}`
-      + `（重判通路已置 NULL: ${rejudge.join('/')}，D17 / C43）`)
+    this.deps.log(`回填: embedded_langs ok=${ok} failed=${failed} 预算跳过=${budgetSkipped}`
+      + `（用时 ${Math.round((Date.now() - startedAt) / 1000)}s / 预算 ${Math.round(budgetMs / 1000)}s；`
+      + ` 重判通路已置 NULL: ${rejudge.join('/')}，D17 / C43）`)
   }
 
   /** C21 存量回填 pass：给 `works.provider_ids IS NULL` 的作品补 imdb（boot 一次，不进主循环）。
@@ -3728,6 +3886,8 @@ export class ScoutDaemonV2 {
       inFlight: this.verifySweepInFlight,
       lastAt: last,
       now,
+      // G-6：巡检间隔可覆盖（env VERIFY_SWEEP_EVERY_MIN）。缺省用 VERIFY_SWEEP_EVERY_MS(15min)。
+      everyMs: this.deps.verifySweepEveryMs?.(),
     })
     if (!due) return
 

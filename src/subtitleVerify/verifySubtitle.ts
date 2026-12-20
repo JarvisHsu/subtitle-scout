@@ -17,6 +17,7 @@
 import {
   detectOffset as defaultDetectOffset,
   CONFIDENT_THRESHOLD,
+  SHIFT_CONFIDENT_THRESHOLD,
   BIN_MS,
   type SpeechSpan,
   type AlignDetectResult,
@@ -26,7 +27,8 @@ import {
   type ReferenceSource,
 } from './referenceSource.js'
 import {
-  loadSpans as defaultLoadSpans,
+  loadSpansDetailed as defaultLoadSpansDetailed,
+  type LoadSpansResult,
   hashSubtitleContent as defaultHashSubtitleContent,
 } from './subtitleSpans.js'
 import type { SubtitleVerdict, SubtitleVerifyRepo } from '../v2/subtitleVerifyRepo.js'
@@ -79,6 +81,8 @@ export interface VerifySubtitleOpts {
     subtitlePath: string,
   ) => Promise<ReferenceSource | null>
   loadOurSpans?: (path: string) => Promise<SpeechSpan[] | null>
+  /** G-16：三态加载器（区分 unreadable / no-cues）。生产走它；只注入 loadOurSpans 时降级映射。 */
+  loadOurSpansDetailed?: (path: string) => Promise<LoadSpansResult>
   detect?: (ref: readonly SpeechSpan[], ours: readonly SpeechSpan[]) => AlignDetectResult
   hashSubtitle?: (path: string) => Promise<string | null>
   /**
@@ -108,7 +112,19 @@ export async function verifySubtitleAlignment(
   const findReference = opts?.findReference
     ?? ((v: string, s: string) =>
       defaultFindReferenceSource(v, s, { skipEmbeddedTier: opts?.skipEmbeddedTier === true }))
-  const loadOurSpans = opts?.loadOurSpans ?? defaultLoadSpans
+  // G-16：优先用三态加载器；只有老注入点（loadOurSpans）时按它的语义降级映射——
+  // 老契约的 null 无法区分数值，**保守映射成 unreadable**（不落库、可重试），
+  // 而不是继续把"读不到"写成结论。
+  const loadOurSpansDetailed = opts?.loadOurSpansDetailed ?? (async (p: string): Promise<LoadSpansResult> => {
+    if (opts?.loadOurSpans) {
+      const spans = await opts.loadOurSpans(p)
+      // 老契约无法给出错误码：标 'UNKNOWN'（而不是伪装成某个具体 errno）。
+      if (spans === null) return { kind: 'unreadable', code: 'UNKNOWN' }
+      if (spans.length === 0) return { kind: 'no-cues' }
+      return { kind: 'ok', spans }
+    }
+    return defaultLoadSpansDetailed(p)
+  })
   const detect = opts?.detect ?? defaultDetectOffset
   const hashSubtitle = opts?.hashSubtitle ?? defaultHashSubtitleContent
 
@@ -116,12 +132,39 @@ export async function verifySubtitleAlignment(
   // unverifiable，下次也得靠它判断文件有没有变），spans 拿不到就没得比。
   const subtitleHash = await hashSubtitle(subtitlePath)
 
+  // G-30（2026-12-10）：哈希为 null 时**不做那次重试**（但判读照做——既有契约不变）。
+  // 生产实测（22:54~23:00）sweep 每条恰好 90s 超时，相邻两条相隔正好 90 秒。算式：
+  //   hashSubtitle(20s) + loadOurSpans(20s) + 重试(20s) + findReference(20s) ≈ 80s
+  // 一个读不动的文件要花 80 秒才被判失败，480s 预算只够处理 6~12 条。
+  // 既然紧接着的哈希读刚刚失败，立刻重试大概率还是失败——省下这 20 秒。
+  const hashReadFailed = subtitleHash === null
+
   // **待检侧先于参考源**，刻意的顺序：自己都解析不出 cue 时，参考源那一层可能要串行 spawn
   // 数条 ffmpeg（最坏数分钟，见 referenceSource.ts 头注释）去换一个注定用不上的答案。
-  const ourSpans = await loadOurSpans(subtitlePath)
-  if (ourSpans === null || ourSpans.length === 0) {
-    return unverifiable('our subtitle unreadable or has no cues', subtitleHash)
+  //
+  // G-16/G-18：这里必须**区分"读不到"与"没有 cue"**。
+  //  · 读不到 = 环境问题（FUSE 抖动/瞬时失败）⇒ **抛异常**，让 runVerifySweep 按"检测失败"
+  //    处理——它刻意不落库（见 verifySweep.ts 的 `result.failed++` 分支注释）。
+  //  · 没有 cue = 读到了但解析不出时段 ⇒ 可以落库的结论。
+  //
+  // G-18 加的两件事，针对"生产上一轮 90% 读失败"：
+  //  ① 抛出的错误里带上 **errno code**（此前被 readSubtitleText 吞掉，只能猜）；
+  //  ② 非 ENOENT 的读失败**重试一次**（+300ms 退避）。字幕都是 100KB 级的小文件，
+  //     一次重试的成本远低于把整条漏检到下一轮（15 分钟后）。
+  //     ENOENT 不重试：文件不在就是不在，重试只是白等。
+  let ourLoaded = await loadOurSpansDetailed(subtitlePath)
+  if (ourLoaded.kind === 'unreadable' && ourLoaded.code !== 'ENOENT' && !hashReadFailed) {
+    await new Promise((r) => setTimeout(r, 300))
+    ourLoaded = await loadOurSpansDetailed(subtitlePath)
   }
+  if (ourLoaded.kind === 'unreadable') {
+    // 抛而不是落库：这不是结论，是"我们没读到"。code 进消息，供排障区分瞬时/永久。
+    throw new Error(`our subtitle unreadable [${ourLoaded.code}] (retryable): ${subtitlePath}`)
+  }
+  if (ourLoaded.kind === 'no-cues') {
+    return unverifiable('our subtitle has no cues (text parsed, 0 speech spans)', subtitleHash)
+  }
+  const ourSpans = ourLoaded.spans
 
   const reference = await findReference(videoPath, subtitlePath)
   // 无参考源 → 诚实判"无法验证"（UI 显示绿色，不是黄色：我们没发现问题，
@@ -138,8 +181,19 @@ export async function verifySubtitleAlignment(
   // 校正按钮。它和"分数极低"对用户是同一件事——我们没能验证——所以合并成同一档，
   // 用 detail 区分供排障。帧率不匹配也自然落在这里（时间轴线性拉伸，任何单一位移都对不齐、
   // 分数必低），不为它单开一档。
+  // G-39（2026-12-13）：detail 里带上**实际分数**。
+  //
+  // `unverifiable()` 会把 score 置 null（"灰区里那个数是噪声，不外带"），
+  // 于是排障时只能看到 "score below confident threshold"，**看不出是 0.74 还是 0.2**。
+  // 生产实测 97 条灰区记录全都无法复核；而目标要求"判定阈值与证据要能复核"。
+  // 分数写进 detail 字符串（不是恢复 score 字段）：既保留"不外带 score 字段"的原设计，
+  // 又让证据可查。
   if (score < CONFIDENT_THRESHOLD) {
-    return unverifiable(`${base}; score below confident threshold`, subtitleHash, reference.tier)
+    return unverifiable(
+      `${base}; score below confident threshold (score=${score.toFixed(3)}, need >=${CONFIDENT_THRESHOLD})`,
+      subtitleHash,
+      reference.tier,
+    )
   }
 
   // 分数够但偏移不显著 → aligned（绿、沉默）。见 SIGNIFICANT_OFFSET_MS：
@@ -155,6 +209,16 @@ export async function verifySubtitleAlignment(
       detail: `${base}; aligned within ${SIGNIFICANT_OFFSET_MS}ms`,
       subtitleHash,
     }
+  }
+
+  // 分数够且偏移显著 → 还要过一道**更高的**门槛才能判 shifted（见 SHIFT_CONFIDENT_THRESHOLD）。
+  if (score < SHIFT_CONFIDENT_THRESHOLD) {
+    return unverifiable(
+      `${base}; shifted-ish (offset ${offsetMs}ms) but score ${score.toFixed(3)} < shift threshold` +
+      ` ${SHIFT_CONFIDENT_THRESHOLD} — 多半是参考源来自不同发布版本/剪辑（时间轴会漂移），不是本片的恒定偏移`,
+      subtitleHash,
+      reference.tier,
+    )
   }
 
   // 分数够且偏移显著 → shifted（红，可校正）。这是唯一带出 offsetMs 的一档，

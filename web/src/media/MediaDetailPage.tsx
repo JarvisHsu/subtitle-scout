@@ -30,7 +30,7 @@ import type {
   EpisodeState,
 } from '../api/types.js'
 import { backdropUrl, heroPosterUrl, api } from '../api/client.js'
-import { useT } from '../i18n/useT.js'
+import { useT, type TKey } from '../i18n/useT.js'
 import { localizeError } from '../lib/errorText.js'
 import { EpisodeCell, formatEpisodeNumber } from './EpisodeCell.js'
 import { EpisodeMark } from './EpisodeMark.js'
@@ -264,7 +264,7 @@ function Legend() {
  *  对不上，`t()` 会回落到键名或者空串，用户看到的就是一句英文枚举或一片空白——
  *  那种"看起来有反馈"的假反馈正是本仓反复修的那类。表里没有的（后端将来加了新原因）
  *  一律原样显示枚举，宁可难看也要可查。 */
-const REJECT_TEXT: Record<string, string> = {
+const REJECT_TEXT: Record<string, TKey> = {
   'already-covered': 'media_fetch_reject_already_covered',
   'no-subtitle-needed': 'media_fetch_reject_no_subtitle_needed',
   'translate-workbench': 'media_fetch_reject_translate_workbench',

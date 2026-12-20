@@ -6,7 +6,7 @@ import {
   verifyAndRecord,
   SIGNIFICANT_OFFSET_MS,
 } from './verifySubtitle.js'
-import { CONFIDENT_THRESHOLD, UNCONFIDENT_THRESHOLD, BIN_MS, type SpeechSpan } from './alignDetect.js'
+import { CONFIDENT_THRESHOLD, UNCONFIDENT_THRESHOLD, SHIFT_CONFIDENT_THRESHOLD, BIN_MS, type SpeechSpan } from './alignDetect.js'
 import type { ReferenceSource } from './referenceSource.js'
 import type { Cue } from '../files/subtitleInspect.js'
 
@@ -92,24 +92,54 @@ describe('verifySubtitleAlignment — 三值判读', () => {
     })
   })
 
-  describe('unverifiable：待检字幕自己就读不出来', () => {
-    it('待检字幕读不动 → unverifiable', async () => {
-      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ourSpans: null }))
-      expect(r.verdict).toBe('unverifiable')
-      expect(r.detail).toContain('unreadable')
+  describe('G-16：待检字幕自己就读不出来', () => {
+    it('🔴 读不动（毫秒级失败）→ **抛异常**，不落库（留待重试）', async () => {
+      // 契约变更（2026-12-10）：旧实现把"读失败"和"没有 cue"合并成一句
+      // "our subtitle unreadable or has no cues" 落库。生产实测 58 行带着这句，
+      // 抽查 5 个文件全都可读、cue 601~1049 —— 全是 FUSE 瞬时读失败被记成永久结论。
+      // runVerifySweep 对**抛异常**的条目刻意不写库（写了会让 needsRecheck 认为"检过了"）。
+      await expect(verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ourSpans: null })))
+        .rejects.toThrow(/unreadable/)
     })
 
-    it('待检字幕解析出 0 条 cue → unverifiable', async () => {
+    it('🔴 读到了但解析出 0 条 cue → unverifiable（这是结论，可落库）', async () => {
       const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ourSpans: [] }))
       expect(r.verdict).toBe('unverifiable')
+      expect(r.detail).toContain('no cues')
+    })
+
+    it('🔴 G-18：非 ENOENT 的读失败**重试一次**，第二次成功就正常出结论', async () => {
+      // 生产实测（04:18Z）一轮 sweep 90% 读失败，但同样的文件单独读全部成功
+      // ⇒ 瞬时争用。重试一次的成本远低于漏检到下一轮（15 分钟后）。
+      let calls = 0
+      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+        ...opts({ score: 0.99, offsetMs: 5000 }),
+        loadOurSpansDetailed: async () => {
+          calls++
+          if (calls === 1) return { kind: 'unreadable', code: 'ETIMEDOUT' }
+          return { kind: 'ok', spans: [{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 3000 }] }
+        },
+      })
+      expect(calls).toBe(2)
+      expect(r.verdict).toBe('shifted')
+    })
+
+    it('🔴 G-18：ENOENT **不重试**（文件不在就别白等），且错误消息带 errno', async () => {
+      let calls = 0
+      await expect(verifySubtitleAlignment('/v.mkv', '/s.srt', {
+        ...opts({}),
+        loadOurSpansDetailed: async () => { calls++; return { kind: 'unreadable', code: 'ENOENT' } },
+      })).rejects.toThrow(/ENOENT/)
+      expect(calls).toBe(1)
     })
 
     it('待检侧先于参考源：自己读不出时不去找参考源（① 层最坏要 spawn 数条 ffmpeg）', async () => {
       let called = false
-      await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      // G-16 后这里会抛（读不到=不落库），但顺序不变：抛之前绝不能去找参考源。
+      await expect(verifySubtitleAlignment('/v.mkv', '/s.srt', {
         ...opts({ ourSpans: null }),
         findReference: async () => { called = true; return embeddedRef },
-      })
+      })).rejects.toThrow()
       expect(called).toBe(false)
     })
   })
@@ -211,10 +241,29 @@ describe('verifySubtitleAlignment — 三值判读', () => {
       expect(r).toMatchObject({ verdict: 'shifted', offsetMs: 2000, score: 0.96, referenceTier: 'embedded' })
     })
 
-    it('恰好 CONFIDENT_THRESHOLD + 显著偏移 → shifted（阈值边界含入）', async () => {
-      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt',
+    it('🔴 G-11：恰好 CONFIDENT_THRESHOLD + 显著偏移 → **unverifiable**（不再判红）', async () => {
+      // 契约变更（2026-12-10）：判 shifted 会亮红芯片 + 给出一个**真的改写用户文件**的校正按钮，
+      // 而判 aligned / unverifiable 只是沉默。这个不对称要求 shifted 用更高的门槛。
+      // 实测依据：Loki S02E04（item 3917）score=0.7676 被判 shifted，但两份字幕按序号配对的
+      // 差值从 0 漂到 2900ms（只有 16.6% 落在中位数 ±200ms 内）——是不同发布版本的剪辑差异，
+      // 不是恒定平移，给用户的校正按钮根本修不好。
+      const r = await verifySubtitleAlignment('/v/mkv', '/s.srt',
         opts({ score: CONFIDENT_THRESHOLD, offsetMs: 5000 }))
+      expect(r.verdict).toBe('unverifiable')
+      expect(r.offsetMs).toBeNull()   // 不敢校正：偏移量不外带
+      expect(r.detail).toContain('shift threshold')
+    })
+
+    it('🔴 G-11：恰好 SHIFT_CONFIDENT_THRESHOLD + 显著偏移 → shifted（阈值边界含入）', async () => {
+      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt',
+        opts({ score: SHIFT_CONFIDENT_THRESHOLD, offsetMs: 5000 }))
       expect(r.verdict).toBe('shifted')
+      expect(r.offsetMs).toBe(5000)
+    })
+
+    it('🔴 G-11：真阳性形态（score 很高、恒定偏移）→ 仍然判 shifted', async () => {
+      const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ score: 0.97, offsetMs: 1500 }))
+      expect(r).toMatchObject({ verdict: 'shifted', offsetMs: 1500 })
     })
 
     it('刚低于 CONFIDENT_THRESHOLD 一点点 → 落回 unverifiable（不敢报红）', async () => {
@@ -389,5 +438,13 @@ describe('verifyAndRecord — 检测并落库', () => {
     // 想在这里写盘就必须先改接口，改接口会被 review 看见。此测试锁住这个性质。
     const injectableKeys = Object.keys(opts())
     expect(injectableKeys).toEqual(['findReference', 'loadOurSpans', 'detect', 'hashSubtitle'])
+  })
+})
+
+describe('G-39: 灰区 unverifiable 的 detail 必须带实际分数（证据可复核）', () => {
+  it('score 略低于阈值 → detail 里能看到具体数值', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ score: 0.712, offsetMs: 5000 }))
+    expect(r.verdict).toBe('unverifiable')
+    expect(r.detail).toContain('score=0.712')
   })
 })

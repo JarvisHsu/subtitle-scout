@@ -665,6 +665,32 @@ describe('listSubtitleQueue（recheck_after 消费，死循环修复）', () => 
     expect(paths).toContain('ShowB/E01.mkv'.includes('E01') ? 'E01.mkv' : 'x') // ShowB 的（退避已过）
   })
 
+  it('🔴 G-4：新加入的作品排在队首（旧实现按 TMDB id 排，新片要等全库跑完）', () => {
+    // 生产背景（2026-12-10）：识别队列早已是 `ORDER BY MAX(mtime) DESC`（新的先来），
+    // 唯独字幕队列写的是 `ORDER BY w.id, f.season, f.episode` —— TMDB id 与"何时入库"
+    // 毫无关系，于是刚上传的新片若 id 排得靠后，就要等整个队列跑完才轮到它，
+    // 30 分钟 SLA 直接吃满。这条用例把"新的先来"钉死。
+    const fresh = openDb(':memory:')
+    const mkWork = (id: string, title: string) =>
+      fresh.prepare(`INSERT INTO works (id, title, media_type, created_at, updated_at) VALUES (?,?,?,?,?)`)
+        .run(id, title, 'movie', 1000, 1000)
+    const mkFile = (path: string, workId: string, mtime: number) =>
+      fresh.prepare(`INSERT INTO files (path, dir, filename, size, mtime, work_dir, work_id, needs_subtitle, updated_at)
+                     VALUES (?,?,?,?,?,?,?,?,?)`)
+        .run(path, path.slice(0, path.lastIndexOf('/')), path.slice(path.lastIndexOf('/') + 1),
+          100, mtime, path.slice(0, path.lastIndexOf('/')), workId, 1, 1000)
+
+    // 故意让"新片"的 TMDB id 更大：按 id 升序排它必然垫底，正好是这个 bug 的形态。
+    mkWork('tmdb:10', 'OldMovie')
+    mkWork('tmdb:99', 'NewMovie')
+    mkFile('/media/Movies/OldMovie/x.mkv', 'tmdb:10', 1000)
+    mkFile('/media/Movies/NewMovie/y.mkv', 'tmdb:99', 9_000_000)
+
+    const q = listSubtitleQueue(fresh, ['/media/Movies'], Date.now())
+    expect(q.map((i) => i.workId)).toEqual(['tmdb:99', 'tmdb:10'])
+    fresh.close()
+  })
+
   it('退避已过（recheck_after 过去）→ 重新入队', () => {
     const queue = listSubtitleQueue(db, ['/media/TV'], Date.now())
     // ShowB/E01 的 recheck_after 已过 → 应在队列
