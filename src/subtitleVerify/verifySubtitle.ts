@@ -32,6 +32,7 @@ import {
   hashSubtitleContent as defaultHashSubtitleContent,
 } from './subtitleSpans.js'
 import type { SubtitleVerdict, SubtitleVerifyRepo } from '../v2/subtitleVerifyRepo.js'
+import type { AudioAlignFinding } from './audioAlign.js'
 
 /**
  * 判"红"所需的最小偏移量。低于此值即便分数很高也判 aligned（绿、沉默）。
@@ -90,6 +91,18 @@ export interface VerifySubtitleOpts {
    * 只有**默认实现**会读它——若调用方注入了自己的 `findReference`，那个实现自己负责策略。
    */
   skipEmbeddedTier?: boolean
+  /**
+   * #5（2026-12-20）：**无参考源时的音频能量窗口兜底**。注入即启用（实现见 audioAlign.ts 的
+   * `findAudioOffset`，测试注入假实现）。
+   *
+   * 为什么是"无参考源时"才走：① 内嵌轨 / ② 同目录字幕是**同一份时间轴的直接证据**（Jaccard
+   * 0.75/0.85 的高精度门）；音频能量是间接证据（规格更粗、而且有音乐/音效噪声），只在两条
+   * 直接参考都拿不到时（云盘部署的常态）才用，能用强的就不用弱的。
+   *
+   * 返回 null = 没有可靠结论（如窗口无对话密度、字节超预算、相关系数不够）→ 调用方仍判
+   * `unverifiable`，不假装验过。
+   */
+  findAudioOffset?: (videoPath: string, ours: readonly SpeechSpan[]) => Promise<AudioAlignFinding | null>
 }
 
 /** 无法验证的统一构造口。**三个内部字段一律清空**（除已知的 tier/hash）：
@@ -167,9 +180,44 @@ export async function verifySubtitleAlignment(
   const ourSpans = ourLoaded.spans
 
   const reference = await findReference(videoPath, subtitlePath)
-  // 无参考源 → 诚实判"无法验证"（UI 显示绿色，不是黄色：我们没发现问题，
-  // 不等于我们发现了问题）。铁律②：这是最常见的一档，绝不能演化成警告色。
+  // 无参考源 → 先看有没有注入音频能量窗口兜底（#5：云盘部署的常态——没有第二份字幕、
+  // 内嵌轨又读不起）。它自己内部会把"没把握"折成 null，返回 null 时仍落下面的诚实 unverifiable。
   if (reference === null) {
+    if (opts?.findAudioOffset) {
+      let audio: AudioAlignFinding | null = null
+      try {
+        audio = await opts.findAudioOffset(videoPath, ourSpans)
+      } catch {
+        // 增益路径：音频兜底炸了不该把整条检测变成 "failed"（那会让 sweep 当媒体链路故障处理）。
+        audio = null
+      }
+      if (audio !== null) {
+        const base = `ref=audio: ${audio.detail}`
+        // 音频档用自己的可靠门（r / prominence，见 audioAlign.ts 文件头的实测阈值），
+        // **不再**套 Jaccard 的 CONFIDENT/SHIFT_CONFIDENT 阈值：两者量纲不同（皮尔逊 r 的
+        // 可靠峰值在 0.50~0.67，用 0.75 会是"永远达不到"；0.85 更不可能）。
+        if (Math.abs(audio.offsetMs) < SIGNIFICANT_OFFSET_MS) {
+          return {
+            verdict: 'aligned',
+            offsetMs: null,
+            score: audio.score,
+            referenceTier: 'audio',
+            detail: `${base}; aligned within ${SIGNIFICANT_OFFSET_MS}ms`,
+            subtitleHash,
+          }
+        }
+        return {
+          verdict: 'shifted',
+          offsetMs: audio.offsetMs,
+          score: audio.score,
+          referenceTier: 'audio',
+          detail: base,
+          subtitleHash,
+        }
+      }
+    }
+    // 无参考源 → 诚实判"无法验证"（UI 显示绿色，不是黄色：我们没发现问题，
+    // 不等于我们发现了问题）。铁律②：这是最常见的一档，绝不能演化成警告色。
     return unverifiable('no reference source', subtitleHash)
   }
 

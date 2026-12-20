@@ -12,7 +12,7 @@
 // 它本身已于第 7 步 B 组随 src/v2/daemon.ts 删除——详见那条用例自己的注释）。
 import { describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_SWEEP_EVERY_MIN_ENV, ROOT_PROBE_DEEP_EVERY_MIN_ENV } from './watchWiring.js'
+import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_AUDIO_TIER_ENV, VERIFY_SWEEP_EVERY_MIN_ENV, ROOT_PROBE_DEEP_EVERY_MIN_ENV } from './watchWiring.js'
 // 翻译工作台 jobId 的唯一构造入口（GC 炸弹修复）：不在测试里复述目录名格式，理由同 subtitleJobId。
 import { translateJobId } from '../v2/ownIds.js'
 import { openDb } from '../v2/db.js'
@@ -422,23 +422,35 @@ describe('S-11 字幕时间轴校验开关（envFlag + 默认关闭）', () => {
     expect(buildDaemonV2Deps(mkArgs().args as any).verifySweepEveryMs?.()).toBeUndefined()
   })
 
-  it('env 未设 → 两个开关都关（默认不开昂贵 I/O）', () => {
+  it('env 未设 → 三个开关都关（默认不开昂贵 I/O）', () => {
     vi.stubEnv(VERIFY_SWEEP_ENABLED_ENV, undefined as unknown as string)
     vi.stubEnv(VERIFY_SKIP_EMBEDDED_TIER_ENV, undefined as unknown as string)
+    vi.stubEnv(VERIFY_AUDIO_TIER_ENV, undefined as unknown as string)
     const { args } = mkArgs()
     const deps = buildDaemonV2Deps(args as any)
     expect(deps.verifySweepEnabled?.()).toBe(false)
     expect(deps.verifySkipEmbeddedTier?.()).toBe(false)
+    expect(deps.verifyAudioTier?.()).toBe(false)
     vi.unstubAllEnvs()
   })
 
-  it('env 置 1 → 两个开关都开，且是"每次用时现读"（函数而非求值一次）', () => {
+  it('env 置 1 → 三个开关都开，且是"每次用时现读"（函数而非求值一次）', () => {
     const { args } = mkArgs()
     const deps = buildDaemonV2Deps(args as any)
     vi.stubEnv(VERIFY_SWEEP_ENABLED_ENV, '1')
     vi.stubEnv(VERIFY_SKIP_EMBEDDED_TIER_ENV, '1')
+    vi.stubEnv(VERIFY_AUDIO_TIER_ENV, '1')
     expect(deps.verifySweepEnabled?.()).toBe(true)
     expect(deps.verifySkipEmbeddedTier?.()).toBe(true)
+    expect(deps.verifyAudioTier?.()).toBe(true)
+    vi.unstubAllEnvs()
+  })
+
+  it('VERIFY_AUDIO_TIER 的坏值（0/off/abc）一律 false（失败即关闭昂贵 I/O）', () => {
+    for (const bad of ['', '0', 'off', 'abc']) {
+      vi.stubEnv(VERIFY_AUDIO_TIER_ENV, bad)
+      expect(buildDaemonV2Deps(mkArgs().args as any).verifyAudioTier?.(), `bad=${JSON.stringify(bad)}`).toBe(false)
+    }
     vi.unstubAllEnvs()
   })
 })
