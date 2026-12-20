@@ -110,8 +110,16 @@ export const AUDIO_AGREEMENT_MS = 600
  */
 export const AUDIO_MAX_WINDOW_BYTES = 64 * 1024 * 1024
 
-/** ffmpeg 单窗解码的墙钟超时。到点不再等它（见 decodeAudioWindow 的实现注释）。 */
-export const AUDIO_DECODE_TIMEOUT_MS = 75_000
+/** ffmpeg 单窗解码的墙钟超时。到点不再等它（见 decodeAudioWindow 的实现注释）。
+ *
+ *  取 30s 而不是 75s（2026-12-20 首轮生产实测）：sweep 的**单条超时是 90s**
+ *  （VERIFY_SWEEP_ITEM_TIMEOUT_MS），两个窗口各 75s 最坏 150s ⇒ 大量条目被外层掐成
+ *  `verify N 超时（90s）`（不落库、白烧窗口）。30s × 2 = 60s 稳在 90s 内；
+ *  正常 1080p 冷读 10~20s 通过，4K 重码流窗口在 30s 被止损后落入 no measurement → unverifiable。 */
+export const AUDIO_DECODE_TIMEOUT_MS = 30_000
+
+/** 整个音频档（所有窗口）的总墙钟预算：开新窗口之前查。与 90s 单条超时对齐留 30s 余量。 */
+export const AUDIO_TOTAL_BUDGET_MS = 60_000
 
 /** 次峰排除带（±2 秒）：避免把主峰旁边因平滑/取整造成的肩峰当成"第二个峰"。 */
 const SECOND_PEAK_EXCLUDE_BINS = 20
@@ -434,6 +442,8 @@ export interface FindAudioOffsetOpts {
   strongR?: number
   strongProminence?: number
   agreementMs?: number
+  /** 所有窗口加起来的总墙钟预算（开新窗口前查），默认 AUDIO_TOTAL_BUDGET_MS。 */
+  totalBudgetMs?: number
   /** 注入点：解一段音频。默认 decodeAudioWindow（spawn ffmpeg）。 */
   decode?: (videoPath: string, startSec: number, durSec: number) => Promise<Buffer | null>
   /** 内部诊断回调（日志）。 */
@@ -470,6 +480,8 @@ export async function findAudioOffset(
   const decode = opts.decode ?? ((p: string, s: number, d: number) => decodeAudioWindow(p, s, d))
   const note = opts.onNote ?? (() => {})
   const maxShiftBins = Math.max(1, Math.round(padMs / BIN_MS))
+  const totalBudgetMs = opts.totalBudgetMs ?? AUDIO_TOTAL_BUDGET_MS
+  const startedAt = Date.now()
 
   const windows = pickDialogueWindows(ours, { windowMs, maxWindows })
   if (windows.length === 0) {
@@ -496,6 +508,12 @@ export async function findAudioOffset(
   for (const w of windows) {
     const absStartMs = w.startMs - padMs
     if (absStartMs < 0) continue // 片头太近、补不出左侧 pad → 这条窗不测（选窗已避开 12% 片头，罕见）
+    // 开新窗之前查总预算：已花的时间太多就不开下一窗（否则外层 90s 单条超时会把整条掐死、
+    // 连已测窗口的结论也落不了库）。第一条窗天然无条件被开工（elapsed≈0）。
+    if (Date.now() - startedAt > totalBudgetMs) {
+      note(`window budget ${totalBudgetMs}ms exhausted before ${Math.round(w.startMs / 1000)}s`)
+      break
+    }
     const totalMs = windowMs + 2 * padMs
     const pcm = await decode(videoPath, absStartMs / 1000, totalMs / 1000)
     if (pcm === null) {
