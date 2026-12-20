@@ -306,7 +306,12 @@ export function selectVerifyCandidatesFromFiles(
         WHERE f.sub_status = 'covered'
           AND (v.item_id IS NULL
                OR (v.verdict = 'unverifiable' AND v.checked_at < ?))
-        ORDER BY f.id`,
+        -- #4（2026-12-20）：**新装字幕优先**。原来 ORDER BY f.id：新片装上的字幕排在
+        -- 400+ 条存量后面，而开启音频兜底档后每条要 20~40s、一轮只处理十几条（8 分钟预算）
+        -- ⇒ 新字幕要等几小时才被校验——与「新加的片尽快拿到正确的字幕」相悖。
+        -- 按 covered_at DESC（= 字幕最近变成 covered 的时刻，触发器的外部事实）排；NULL 在
+        -- DESC 里自动排最后（老数据/没触发过 trigger 的），同刻用 id 兜底保持确定顺序。
+        ORDER BY f.covered_at DESC, f.id`,
     )
     .all(now - VERIFY_RECHECK_UNVERIFIABLE_MS) as Array<{ item_id: string; video_path: string; sidecar_langs: string | null }>
 
