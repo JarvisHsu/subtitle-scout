@@ -582,3 +582,86 @@ describe('verifySweep', () => {
     })
   })
 })
+
+// #18（2026-12-21）：onVerified 后处理钩子（自动校正挂载点）——在单条 90s 超时之外，
+// 独立超时 + 异常隔离，不影响 checked/failed 计数与后续条目。
+describe('runVerifySweep：onVerified 后处理钩子（#18）', () => {
+  let db: ScoutDb
+  let repo: SubtitleVerifyRepo
+  const logs: string[] = []
+
+  beforeEach(() => {
+    db = openDb(':memory:')
+    repo = new SubtitleVerifyRepo(db)
+    logs.length = 0
+  })
+
+  const seed = (p: string): void => {
+    db.prepare(
+      `INSERT INTO files (path, dir, filename, size, mtime, updated_at, sub_status, sidecar_langs) VALUES (?,?,?,?,?,?,?,?)`,
+    ).run(p, p.replace(/\/[^/]+$/, ''), p.split('/').pop()!, 1000, 1000, 1000, 'covered', '["zh-Hans"]')
+  }
+  const resolveSidecar = (videoPath: string, langs: string | null): string | null =>
+    langs ? videoPath.replace(/\.[^.]+$/, '') + '.zh-Hans.srt' : null
+  const make = (over: Partial<VerifySweepDeps> = {}): VerifySweepDeps => ({
+    db,
+    repo,
+    verify: vi.fn(async () => outcome()),
+    log: (m) => logs.push(m),
+    now: () => 1_000_000,
+    resolveSidecar,
+    ...over,
+  })
+
+  it('每条非 null 结果调用 onVerified(candidate, outcome)；verify 返回 null 不调用', async () => {
+    seed('/m/1.mkv')
+    seed('/m/2.mkv')
+    const seen: string[] = []
+    const onVerified = vi.fn(async (c: VerifyCandidate, o: VerifyOutcome) => {
+      seen.push(`${c.itemId}:${o.verdict}`)
+    })
+    const verify = vi.fn(async (c: VerifyCandidate) => (c.videoPath === '/m/2.mkv' ? null : outcome()))
+    const res = await runVerifySweep(make({ verify, onVerified }))
+    expect(res).toEqual({ checked: 1, skipped: 1, failed: 0, budgetSkipped: 0 })
+    expect(onVerified).toHaveBeenCalledTimes(1)
+    expect(seen).toEqual(['1:aligned'])
+  })
+
+  it('onVerified 抛错：只记一行隔离日志，不计 failed，后续条目照常处理', async () => {
+    seed('/m/1.mkv')
+    seed('/m/2.mkv')
+    const onVerified = vi.fn(async (c: VerifyCandidate) => {
+      if (c.videoPath === '/m/1.mkv') throw new Error('auto-correct exploded')
+    })
+    const res = await runVerifySweep(make({ onVerified }))
+    expect(res).toEqual({ checked: 2, skipped: 0, failed: 0, budgetSkipped: 0 })
+    expect(onVerified).toHaveBeenCalledTimes(2)
+    expect(logs.some((l) => l.includes('后处理失败') && l.includes('auto-correct exploded'))).toBe(true)
+  })
+
+  it('onVerified 超时：afterVerifyTimeoutMs 独立截止，不计 failed，后续条目继续', async () => {
+    seed('/m/1.mkv')
+    seed('/m/2.mkv')
+    const onVerified = vi.fn(async (c: VerifyCandidate) => {
+      if (c.videoPath === '/m/1.mkv') await new Promise(() => {})
+    })
+    const res = await runVerifySweep(make({ onVerified, afterVerifyTimeoutMs: 20 }))
+    expect(res).toEqual({ checked: 2, skipped: 0, failed: 0, budgetSkipped: 0 })
+    expect(onVerified).toHaveBeenCalledTimes(2)
+    expect(logs.some((l) => l.includes('后处理失败') && l.includes('超时'))).toBe(true)
+  })
+
+  it('后处理不受单条 itemTimeoutMs 约束（在 90s 单条超时之外跑）', async () => {
+    seed('/m/1.mkv')
+    let finished = false
+    const onVerified = vi.fn(async () => {
+      await new Promise((res) => setTimeout(res, 30))
+      finished = true
+    })
+    const res = await runVerifySweep(make({ onVerified, itemTimeoutMs: 5, afterVerifyTimeoutMs: 1000 }))
+    expect(finished).toBe(true)
+    expect(res.failed).toBe(0)
+    expect(res.checked).toBe(1)
+    expect(logs.some((l) => l.includes('后处理失败'))).toBe(false)
+  })
+})

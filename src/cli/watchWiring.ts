@@ -18,6 +18,16 @@ import type { EmbeddedSubtitleTrack } from '../files/streamProbe.js'
 import type { FindSubtitleTask, FindSubtitleBatchReport } from '../agent/findSubtitleWorker.schemas.js'
 import type { TranslateRunItemResult } from '../v2/translateWorkerTask.js'
 import type { ScoutEventInput } from '../core/scoutEvents.js'
+import {
+  envFlag,
+  VERIFY_SKIP_EMBEDDED_TIER_ENV,
+  VERIFY_AUDIO_TIER_ENV,
+  VERIFY_AUTO_CORRECT_ENV,
+} from '../subtitleVerify/verifyRunner.js'
+
+// 常量/解析口已移入 subtitleVerify/verifyRunner.ts（dashboard 也要用，不能从 CLI 接线模块 import）；
+// 这里重导出保持既有调用方与测试的 import 路径不变。
+export { envFlag, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_AUDIO_TIER_ENV, VERIFY_AUTO_CORRECT_ENV }
 
 export interface WatchWiringArgs {
   db: ScoutDb
@@ -153,6 +163,8 @@ export function buildDaemonV2Deps(args: WatchWiringArgs): DaemonV2Deps {
     verifySkipEmbeddedTier: () => envFlag(process.env[VERIFY_SKIP_EMBEDDED_TIER_ENV]),
     // #5（2026-12-20）：无参考源时的音频能量窗口兜底（见 subtitleVerify/audioAlign.ts）。
     verifyAudioTier: () => envFlag(process.env[VERIFY_AUDIO_TIER_ENV]),
+    // #18（2026-12-21）：shifted 字幕自动校正闭环（默认关；写用户文件，默认绝不能开）。
+    verifyAutoCorrect: () => envFlag(process.env[VERIFY_AUTO_CORRECT_ENV]),
     // G-6：巡检时间门可由 env 覆盖（分钟）。缺省/非法/≤0 一律返回 undefined，
     // 让 daemon 回落到 VERIFY_SWEEP_EVERY_MS —— 不在这一层编默认值，避免两处默认不一致。
     verifySweepEveryMs: () => {
@@ -181,20 +193,3 @@ export const ROOT_PROBE_DEEP_EVERY_MIN_ENV = 'ROOT_PROBE_DEEP_EVERY_MIN'
 /** 校验巡检时间门的 env 名（分钟）。不设 = 默认 15 分钟；铺量期可调小，如 5。 */
 export const VERIFY_SWEEP_EVERY_MIN_ENV = 'VERIFY_SWEEP_EVERY_MIN'
 
-/** 校验时跳过参考源①层（抽内嵌轨）的 env 名。云盘部署建议打开。 */
-export const VERIFY_SKIP_EMBEDDED_TIER_ENV = 'VERIFY_SKIP_EMBEDDED_TIER'
-
-/** #5：无参考源时启用音频能量窗口兜底的 env 名（默认关，需显式 1/true/on/yes）。 */
-export const VERIFY_AUDIO_TIER_ENV = 'VERIFY_AUDIO_TIER'
-
-/**
- * 环境变量布尔开关的**唯一**解析口（供上面两个开关与测试共用）。
- *
- * 只认 `1/true/on/yes`（大小写与首尾空白不敏感），**其余一律 false**——包括 `0`、`off`、
- * 空串、以及拼错的任何值。这条"失败即关闭"是有意的：两个开关都通向昂贵 I/O，
- * 一个拼错的 env 值绝不能把它们打开。
- */
-export function envFlag(raw: string | undefined): boolean {
-  if (raw === undefined) return false
-  return ['1', 'true', 'on', 'yes'].includes(raw.trim().toLowerCase())
-}

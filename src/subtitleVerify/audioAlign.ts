@@ -420,6 +420,19 @@ export function decodeAudioWindow(
   })
 }
 
+/** 单个**可靠**窗口的证据（只含过可靠门的窗口）。给上层做结构化判定用（#18 自动校正
+ *  门槛要判断"几窗、窗间是否一致、各自 r/prom"，不能靠解析 detail 字符串）。 */
+export interface AudioWindowEvidence {
+  /** 窗口起点（毫秒，字幕时间轴绝对坐标）。 */
+  startMs: number
+  /** 该窗给出的偏移（毫秒；正 = 字幕比画面晚）。 */
+  offsetMs: number
+  /** 该窗峰值的皮尔逊相关系数。 */
+  r: number
+  /** 主峰相对次峰的突出度。 */
+  prominence: number
+}
+
 export interface AudioAlignFinding {
   /** 可靠窗口的共识偏移（毫秒；正 = 我们的字幕比画面晚，语义同 alignDetect）。 */
   offsetMs: number
@@ -427,6 +440,8 @@ export interface AudioAlignFinding {
   score: number
   /** 单行内部诊断（进 subtitle_verify.detail）。 */
   detail: string
+  /** 参与共识的可靠窗口证据（不落库，只在同轮内存中供自动校正判定）。 */
+  windows: AudioWindowEvidence[]
 }
 
 export interface FindAudioOffsetOpts {
@@ -517,8 +532,12 @@ export async function findAudioOffset(
     const totalMs = windowMs + 2 * padMs
     const pcm = await decode(videoPath, absStartMs / 1000, totalMs / 1000)
     if (pcm === null) {
-      note(`window@${Math.round(w.startMs / 1000)}s: decode failed/timeout`)
-      continue
+      // #17（2026-12-21）：decode 失败/超时即止损——不再开后续窗口。
+      // 生产实测（v0.2.2 首轮 sweep）：4K 重码流条目两窗各 30s 超时，白烧 60s 才落一个
+      // unverifiable。失败几乎总是整文件的（重码流读不动），第二窗不会变好。
+      // 若此前已有可靠窗口（如第二窗失败、首窗有效），下面仍按既有单窗门槛出结论。
+      note(`window@${Math.round(w.startMs / 1000)}s: decode failed/timeout — aborting further windows`)
+      break
     }
     const env = buildEnvelopeDbfs(pcm)
     const mask = buildCueMask(ours, absStartMs, totalMs)
@@ -547,6 +566,13 @@ export async function findAudioOffset(
     return null
   }
 
+  const evidenceWindows: AudioWindowEvidence[] = reliable.map((m) => ({
+    startMs: m.startMs,
+    offsetMs: m.offsetMs,
+    r: m.r,
+    prominence: m.prominence,
+  }))
+
   if (reliable.length === 1) {
     const m = reliable[0]!
     if (m.r < strongR || m.prominence < strongProm) {
@@ -557,6 +583,7 @@ export async function findAudioOffset(
       offsetMs: m.offsetMs,
       score: m.r,
       detail: `audio single-window offset=${m.offsetMs}ms r=${m.r.toFixed(3)} prom=${m.prominence.toFixed(3)} (${diag})`,
+      windows: evidenceWindows,
     }
   }
 
@@ -575,5 +602,6 @@ export async function findAudioOffset(
     offsetMs: consensus,
     score: best.r,
     detail: `audio ${reliable.length}/${measurements.length} window(s) agree offset=${consensus}ms r=${best.r.toFixed(3)} (${diag})`,
+    windows: evidenceWindows,
   }
 }

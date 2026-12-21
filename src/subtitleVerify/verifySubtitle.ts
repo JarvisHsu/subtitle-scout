@@ -32,7 +32,7 @@ import {
   hashSubtitleContent as defaultHashSubtitleContent,
 } from './subtitleSpans.js'
 import type { SubtitleVerdict, SubtitleVerifyRepo } from '../v2/subtitleVerifyRepo.js'
-import type { AudioAlignFinding } from './audioAlign.js'
+import type { AudioAlignFinding, AudioWindowEvidence } from './audioAlign.js'
 
 /**
  * 判"红"所需的最小偏移量。低于此值即便分数很高也判 aligned（绿、沉默）。
@@ -74,6 +74,9 @@ export interface VerifyOutcome {
   detail: string
   /** 内容哈希，落库供日后判"字幕变了需重检"。算不出为 null。 */
   subtitleHash: string | null
+  /** #18：音频档的可靠窗口证据（仅音频档产出结论时带，不落库——同轮内存里供自动校正
+   *  判定"几窗一致、r 多少"用）。非音频档或 unverifiable 时不出现。 */
+  audio?: { windows: AudioWindowEvidence[] }
 }
 
 export interface VerifySubtitleOpts {
@@ -204,6 +207,7 @@ export async function verifySubtitleAlignment(
             referenceTier: 'audio',
             detail: `${base}; aligned within ${SIGNIFICANT_OFFSET_MS}ms`,
             subtitleHash,
+            audio: { windows: audio.windows },
           }
         }
         return {
@@ -213,6 +217,7 @@ export async function verifySubtitleAlignment(
           referenceTier: 'audio',
           detail: base,
           subtitleHash,
+          audio: { windows: audio.windows },
         }
       }
     }

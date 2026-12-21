@@ -209,6 +209,14 @@ describe('findAudioOffset（编排 + 共识）', () => {
     expect(r!.score).toBeGreaterThan(0.9)
     expect(calls.length).toBe(2) // 两个窗口各解一次
     expect(r!.detail).toContain('2/2 window')
+    // #18：结构化窗口证据（可靠窗口数组，供自动校正门槛用）
+    expect(r!.windows).toHaveLength(2)
+    for (const w of r!.windows) {
+      expect(typeof w.startMs).toBe('number')
+      expect(Math.abs(w.offsetMs - 2500)).toBeLessThanOrEqual(200)
+      expect(w.r).toBeGreaterThan(0.5)
+      expect(w.prominence).toBeGreaterThan(0.1)
+    }
   })
 
   it('字幕对齐（偏移 0）→ finding.offsetMs = 0', async () => {
@@ -317,6 +325,31 @@ describe('findAudioOffset（编排 + 共识）', () => {
   it('decode 返回 null（超时/失败）→ null', async () => {
     const r = await findAudioOffset('/v.mkv', truePattern, { decode: async () => null })
     expect(r).toBeNull()
+  })
+
+  // #17（2026-12-21）：首窗失败即止损——不再开第二窗（生产上 4K 重码流两窗各 30s 超时白烧 60s）
+  it('首窗解码失败/超时 → 只调 1 次 decode，不再尝试第二窗，返回 null', async () => {
+    let calls = 0
+    const r = await findAudioOffset('/v.mkv', truePattern, {
+      decode: async () => { calls++; return null },
+    })
+    expect(calls).toBe(1)
+    expect(r).toBeNull()
+  })
+
+  it('第二窗解码失败 → 保留首窗可靠结论（按单窗强门槛），且只多调那一次', async () => {
+    let calls = 0
+    const r = await findAudioOffset('/v.mkv', truePattern, {
+      decode: async (_p, startSec, durSec) => {
+        calls++
+        if (calls >= 2) return null
+        return synthPcm(startSec * 1000, durSec * 1000, activeOf(truePattern))
+      },
+    })
+    expect(calls).toBe(2)
+    expect(r).not.toBeNull()
+    expect(r!.offsetMs).toBe(0)
+    expect(r!.windows).toHaveLength(1)
   })
 })
 

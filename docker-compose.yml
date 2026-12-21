@@ -59,6 +59,8 @@ services:
       VERIFY_SWEEP_ENABLED: ${VERIFY_SWEEP_ENABLED:-}
       VERIFY_SKIP_EMBEDDED_TIER: ${VERIFY_SKIP_EMBEDDED_TIER:-}
       VERIFY_AUDIO_TIER: ${VERIFY_AUDIO_TIER:-}
+      # 自动校正闭环（issue #18）：默认关；开启后高置信 shifted 自动平移（带备份）并重检。
+      VERIFY_AUTO_CORRECT: ${VERIFY_AUTO_CORRECT:-}
       SCAN_INTERVAL_MS: ${SCAN_INTERVAL_MS:-}
       LOG_RETAIN_DAYS: ${LOG_RETAIN_DAYS:-}
       # 跳过原产地即目标语言的影视(如目标中文时跳过国产剧,避免为它们空跑找字幕)
