@@ -195,7 +195,11 @@ export type WriteResult =
  */
 export interface SubtitleWriteDeps {
   repo: Pick<SubtitleVerifyRepo, 'getVerifyResult' | 'needsRecheck'>
-  lib: Pick<LibraryRepo, 'getEpisode' | 'getMovie'>
+  lib: Pick<LibraryRepo, 'getEpisode' | 'getMovie'> & {
+    /** 可选：按 files.id（v2 校验候选的 item_id）取片源路径。v2 生产 episodes/movies 为 0 行，
+     *  locate() 用它在两表查不到时兜底（#20）。省略 = 旧行为（只认 episodes/movies）。 */
+    getVideoPathByFileId?: (itemId: string) => string | null
+  }
   /** 注入点：平移。默认接 shiftSubtitleTiming。 */
   shift: (subtitlePath: string, offsetMs: number) => Promise<ShiftResult>
   /** 注入点：撤销。默认接 revertSubtitleTiming。 */
@@ -224,13 +228,19 @@ function locate(deps: SubtitleWriteDeps, itemId: string): Located {
   if (row === null) {
     return { ok: false, status: 404, error: "this item hasn't been checked yet" }
   }
-  // 片源路径只从库里取。episodes 与 movies 是同一个 item_id 空间的两半（见 db.ts 的
-  // subtitle_verify.item_id 注释），依次查。
+  // 片源路径只从库里取。旧架构（v1）的 item_id 是 episodes/movies 的主键；v2 校验候选的
+  // item_id 是 `files.id`（verifySweep 的 `CAST(f.id AS TEXT)`），而 v2 下 episodes/movies
+  // 已停写（生产 0 行）。所以先查 episodes/movies，查不到再按 files.id 取路径——否则校正/
+  // 撤销在 v2 生产上恒 404（#20 实测）。
   const item = deps.lib.getEpisode(itemId) ?? deps.lib.getMovie(itemId)
-  if (item === null) {
+  let videoPath: string | null = item?.path ?? null
+  if (videoPath === null) {
+    videoPath = deps.lib.getVideoPathByFileId?.(itemId) ?? null
+  }
+  if (videoPath === null) {
     return { ok: false, status: 404, error: 'this item is no longer in the library' }
   }
-  return { ok: true, row, videoPath: item.path }
+  return { ok: true, row, videoPath }
 }
 
 /**

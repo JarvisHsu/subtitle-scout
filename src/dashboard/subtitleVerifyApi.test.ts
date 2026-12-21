@@ -327,6 +327,30 @@ describe('correctSubtitle（POST correct）', () => {
     expect(calls.shift).toEqual([])
   })
 
+  it('#20：v2 生产形态——episodes/movies 没有该 id，但 files 表有（item_id = files.id）→ 按 files.path 校正', async () => {
+    const fr = db.prepare(
+      `INSERT INTO files (path, dir, filename, size, mtime, updated_at, sub_status, sidecar_langs)
+       VALUES (?,?,?,?,?,?,?,?)`,
+    ).run('/media/Show/s1e1.mkv', '/media/Show', 's1e1.mkv', 1000, 1000, 1000, 'covered', '["zh-Hans"]')
+    const fileItemId = String(fr.lastInsertRowid)
+    expect(lib.getEpisode(fileItemId)).toBeNull()
+    expect(lib.getMovie(fileItemId)).toBeNull()
+    seedVerdict(fileItemId, 'shifted', { offsetMs: -3800 })
+    const { deps, calls } = makeDeps()
+    const r = await correctSubtitle(deps, fileItemId, OPTS)
+    expect(r).toEqual({ ok: true, state: 'ok' })
+    expect(calls.shift).toEqual([[SUB, -3800]])
+    expect(calls.reverify).toEqual([[fileItemId, '/media/Show/s1e1.mkv', SUB]])
+  })
+
+  it('#20：files 里也找不到 → 仍 404（不拿空路径去平移）', async () => {
+    seedVerdict('ghost2', 'shifted')
+    const { deps, calls } = makeDeps()
+    const r = await correctSubtitle(deps, 'ghost2', OPTS)
+    expect(r).toEqual({ ok: false, status: 404, error: 'this item is no longer in the library' })
+    expect(calls.shift).toEqual([])
+  })
+
   it('电影条目（movies 表）同样能校正——item_id 是两表共用的一个空间', async () => {
     seedVerdict('m1', 'shifted', { subtitlePath: '/media/Film/film.zh.srt' })
     const { deps, calls } = makeDeps()
