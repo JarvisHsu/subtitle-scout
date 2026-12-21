@@ -403,6 +403,16 @@ export class LibraryRepo {
     return row ?? null
   }
 
+  /** v2 校验候选（verifySweep.selectVerifyCandidatesFromFiles）的 item_id 是 `files.id` 的字符串
+   *  形式（`CAST(f.id AS TEXT)`）。v2 架构下 episodes/movies 已停写（生产 0 行），写扳手的
+   *  locate() 需要按 files.id 找回片源路径；查不到返回 null（不抛）。 */
+  getVideoPathByFileId(itemId: string): string | null {
+    const row = this.db
+      .prepare(`SELECT path FROM files WHERE CAST(id AS TEXT) = ?`)
+      .get(itemId) as { path: string } | undefined
+    return row?.path ?? null
+  }
+
   getSeries(id: string): Series | null {
     const row = this.db.prepare(`SELECT * FROM series WHERE id = ?`).get(id) as Series | undefined
     return row ?? null
