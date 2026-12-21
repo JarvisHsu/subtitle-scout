@@ -145,6 +145,12 @@ const ENOTCONN_RE = /ENOTCONN/
  */
 export const VERIFY_SWEEP_ITEM_TIMEOUT_MS = 90_000
 
+/**
+ * #18（2026-12-21）：`onVerified` 后处理钩子的墙钟超时。取 150s：自动校正的"平移 + 重检"
+ * 最坏 ~120s（autoCorrect 内部的硬截止）+ 30s 余量。后处理在单条 verify 的 90s 超时**之外**
+ * 调用（初次 verify 最长已 60s 音频档预算，再加平移/重检必然超 90s）。 */
+export const VERIFY_SWEEP_AFTER_VERIFY_TIMEOUT_MS = 150_000
+
 /** meta 表的时间门键名。同 daemon 既有的 last_ingest_at / last_trace_prune_at 惯例。 */
 export const VERIFY_SWEEP_META_KEY = 'last_verify_sweep_at'
 
@@ -357,6 +363,14 @@ export interface VerifySweepDeps {
   /** 注入点：检测并落库。默认接线在 cli 侧绑 verifyAndRecord（它自带 needsRecheck 跳过判据）。
    *  必须可注入：ESM 无法 spy 模块导出，而真实实现会 spawn ffmpeg，不注入就没法测本模块。 */
   verify: (c: VerifyCandidate) => Promise<VerifyOutcome | null>
+  /**
+   * #18：单条检测完成（outcome 非 null）后的可选后处理（自动校正等）。
+   * 在单条 `itemTimeoutMs` 之外调用，带独立超时 + 异常隔离：后处理失败/超时只记日志，
+   * **不**计入 failed、不阻塞后续条目；其耗时计入批次预算（下一轮开新条目前的预算检查）。
+   */
+  onVerified?: (c: VerifyCandidate, outcome: VerifyOutcome) => Promise<void>
+  /** 后处理超时，默认 VERIFY_SWEEP_AFTER_VERIFY_TIMEOUT_MS。 */
+  afterVerifyTimeoutMs?: number
   log: (msg: string) => void
   now: () => number
   /** 批次条数上限，默认 VERIFY_SWEEP_MAX_ITEMS。 */
@@ -410,6 +424,7 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
   const maxItems = deps.maxItems ?? VERIFY_SWEEP_MAX_ITEMS
   const budgetMs = deps.budgetMs ?? VERIFY_SWEEP_BUDGET_MS
   const itemTimeoutMs = deps.itemTimeoutMs ?? VERIFY_SWEEP_ITEM_TIMEOUT_MS
+  const afterVerifyTimeoutMs = deps.afterVerifyTimeoutMs ?? VERIFY_SWEEP_AFTER_VERIFY_TIMEOUT_MS
   const result: VerifySweepResult = { checked: 0, skipped: 0, failed: 0, budgetSkipped: 0 }
   // G-17：连续失败计数（成功一条即清零）。见下面 catch 分支的论证。
   let consecutiveFailures = 0
@@ -445,6 +460,19 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
         result.skipped++
       } else {
         result.checked++
+        // #18：后处理（自动校正）——在单条超时之外；失败只记一行，不影响本轮计数。
+        if (deps.onVerified) {
+          try {
+            await withTimeout(
+              deps.onVerified(c, outcome),
+              afterVerifyTimeoutMs,
+              `verify post ${c.itemId}`,
+            )
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            deps.log(`verify sweep: item ${c.itemId} 后处理失败（隔离，继续下一条）：${msg}`)
+          }
+        }
       }
     } catch (error) {
       // 失败不阻塞：记一行继续下一条。刻意**不落库**——超时/异常意味着我们不知道结论，

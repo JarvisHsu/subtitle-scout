@@ -457,6 +457,10 @@ describe('#5 · findAudioOffset 音频兜底档', () => {
     offsetMs,
     score,
     detail: `audio 2/2 window(s) agree offset=${offsetMs}ms r=${score.toFixed(3)}`,
+    windows: [
+      { startMs: 600_000, offsetMs, r: score, prominence: 0.3 },
+      { startMs: 1_800_000, offsetMs, r: Math.max(0.45, score - 0.05), prominence: 0.2 },
+    ],
   })
 
   it('无参考源 + 音频档给出 +2000ms → shifted（referenceTier=audio，offsetMs 原样落库）', async () => {
@@ -520,5 +524,35 @@ describe('#5 · findAudioOffset 音频兜底档', () => {
     expect(called).toBe(0)
     expect(r.verdict).toBe('aligned')
     expect(r.referenceTier).toBe('embedded')
+  })
+})
+
+// #18（2026-12-21）：音频档的 outcome 带结构化窗口证据（自动校正门槛用；不落库）。
+describe('#18 · VerifyOutcome.audio 窗口证据透传', () => {
+  const windows = [
+    { startMs: 421_000, offsetMs: 2000, r: 0.66, prominence: 0.31 },
+    { startMs: 1_527_000, offsetMs: 2100, r: 0.61, prominence: 0.22 },
+  ]
+  it('shifted：outcome.audio.windows 原样带出（供自动校正判定两窗一致/r）', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async () => ({ offsetMs: 2000, score: 0.66, detail: 'stub', windows }),
+    })
+    expect(r.verdict).toBe('shifted')
+    expect(r.audio?.windows).toEqual(windows)
+  })
+
+  it('aligned（|offset|<300ms）：同样带 windows 证据', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async () => ({ offsetMs: 100, score: 0.66, detail: 'stub', windows }),
+    })
+    expect(r.verdict).toBe('aligned')
+    expect(r.audio?.windows).toEqual(windows)
+  })
+
+  it('非音频档（embedded 参考源）：不带 audio 字段', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ref: embeddedRef, offsetMs: 0, score: 1 }))
+    expect(r.audio).toBeUndefined()
   })
 })

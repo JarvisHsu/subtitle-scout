@@ -62,7 +62,7 @@ import { SubtitleVerifyRepo } from '../v2/subtitleVerifyRepo.js'
 import {
   shiftSubtitleTiming, revertSubtitleTiming, BACKUP_SUFFIX,
 } from '../subtitleVerify/shiftTiming.js'
-import { verifyAndRecord } from '../subtitleVerify/verifySubtitle.js'
+import { createVerifyRunner, verifyPolicyFromEnv } from '../subtitleVerify/verifyRunner.js'
 import type { SetupDeps } from './setupApi.js'
 import { buildSetupStatus, buildProviders, putSecret, validateSetupTarget } from './setupApi.js'
 // Task ⑤：/api/v2/health 的 engineEnabled 判据。**复用**而不是第三次手写 `!== 'false'`
@@ -590,6 +590,16 @@ export function startDashboard(opts: DashboardOpts): Promise<Server> {
   // （见 DashboardOpts.subtitleWriteDeps 注释——这是"为可测性而设"的注入口，不是降级开关）。
   const verifyRepo = new SubtitleVerifyRepo(db)
   const libRepo = new LibraryRepo(db)
+  // #16（2026-12-21）：校正/撤销后的重检与 daemon 巡检共用同一份校验执行器（verifyRunner）——
+  // 跳过内嵌轨 / 音频档 / 预算守卫 / 缺时长探测，全部跟部署 env 走，不再裸调 verifyAndRecord
+  // （此前云盘上点一次校正会去抽整片内嵌轨，4K 约 30 分钟）。
+  const runVerifyAfterWrite = createVerifyRunner({
+    db,
+    repo: verifyRepo,
+    now: () => Date.now(),
+    ...verifyPolicyFromEnv(env),
+    log: (m) => console.error(m),
+  })
   const subDeps: SubtitleWriteDeps = {
     repo: verifyRepo,
     lib: libRepo,
@@ -600,10 +610,10 @@ export function startDashboard(opts: DashboardOpts): Promise<Server> {
     // 路径不变、巡检又永不重查已有记录，所以没有这一句两个写扳手都会拿一份作废的结论
     // 去动用户的文件（撤销尤其会用旧备份覆盖新字幕）。
     hashSubtitle: (p) => hashSubtitleContent(p),
-    // 重新检测走 verifyAndRecord（而不是裸 verifySubtitleAlignment）：落库是这一步的**目的**，
-    // 不是副作用——UI 只读 DB，不覆盖那行结论用户就会一直看到旧的红芯片。
+    // 重新检测走共享执行器（内部 verifyAndRecord）：落库是这一步的**目的**，不是副作用——
+    // UI 只读 DB，不覆盖那行结论用户就会一直看到旧的红芯片。策略与巡检同源（#16）。
     reverify: (itemId, videoPath, subtitlePath) =>
-      verifyAndRecord(verifyRepo, itemId, videoPath, subtitlePath, Date.now()),
+      runVerifyAfterWrite(itemId, videoPath, subtitlePath),
     now: () => Date.now(),
     ...subtitleWriteDeps,
   }

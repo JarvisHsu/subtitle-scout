@@ -12,7 +12,7 @@
 // 它本身已于第 7 步 B 组随 src/v2/daemon.ts 删除——详见那条用例自己的注释）。
 import { describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_AUDIO_TIER_ENV, VERIFY_SWEEP_EVERY_MIN_ENV, ROOT_PROBE_DEEP_EVERY_MIN_ENV } from './watchWiring.js'
+import { buildDaemonV2Deps, envFlag, VERIFY_SWEEP_ENABLED_ENV, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_AUDIO_TIER_ENV, VERIFY_AUTO_CORRECT_ENV, VERIFY_SWEEP_EVERY_MIN_ENV, ROOT_PROBE_DEEP_EVERY_MIN_ENV } from './watchWiring.js'
 // 翻译工作台 jobId 的唯一构造入口（GC 炸弹修复）：不在测试里复述目录名格式，理由同 subtitleJobId。
 import { translateJobId } from '../v2/ownIds.js'
 import { openDb } from '../v2/db.js'
@@ -451,6 +451,18 @@ describe('S-11 字幕时间轴校验开关（envFlag + 默认关闭）', () => {
       vi.stubEnv(VERIFY_AUDIO_TIER_ENV, bad)
       expect(buildDaemonV2Deps(mkArgs().args as any).verifyAudioTier?.(), `bad=${JSON.stringify(bad)}`).toBe(false)
     }
+    vi.unstubAllEnvs()
+  })
+
+  it('#18：VERIFY_AUTO_CORRECT 默认关、坏值关、只认 1/true/on/yes（写用户文件的开关失败即关闭）', () => {
+    vi.stubEnv(VERIFY_AUTO_CORRECT_ENV, undefined as unknown as string)
+    expect(buildDaemonV2Deps(mkArgs().args as any).verifyAutoCorrect?.()).toBe(false)
+    for (const bad of ['', '0', 'off', 'abc']) {
+      vi.stubEnv(VERIFY_AUTO_CORRECT_ENV, bad)
+      expect(buildDaemonV2Deps(mkArgs().args as any).verifyAutoCorrect?.(), `bad=${JSON.stringify(bad)}`).toBe(false)
+    }
+    vi.stubEnv(VERIFY_AUTO_CORRECT_ENV, '1')
+    expect(buildDaemonV2Deps(mkArgs().args as any).verifyAutoCorrect?.()).toBe(true)
     vi.unstubAllEnvs()
   })
 })

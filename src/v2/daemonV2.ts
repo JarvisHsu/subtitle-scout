@@ -40,8 +40,10 @@ import type { EmbeddedSubtitleTrack } from '../files/streamProbe.js'
 // 此前 runVerifySweep 只有测试在调（生产 0 次），而它的候选查询读的 episodes/movies/subtitles
 // 三张表在生产各 0 行 ⇒ 整套校验从未跑过一次，`subtitle_verify` 恒 0 行，字幕不同步无人发现。
 import { runVerifySweep, shouldRunVerifySweep, VERIFY_SWEEP_META_KEY } from '../subtitleVerify/verifySweep.js'
-import { verifyAndRecord } from '../subtitleVerify/verifySubtitle.js'
-import { findAudioOffset } from '../subtitleVerify/audioAlign.js'
+import { createVerifyRunner } from '../subtitleVerify/verifyRunner.js'
+import { autoCorrectShifted } from '../subtitleVerify/autoCorrect.js'
+import { shiftSubtitleTiming } from '../subtitleVerify/shiftTiming.js'
+import { hashSubtitleContent } from '../subtitleVerify/subtitleSpans.js'
 import { SubtitleVerifyRepo } from './subtitleVerifyRepo.js'
 import { mapWithConcurrency } from './probeConcurrency.js'
 // C21 回填 pass 用它把 works.id（'tmdb:<id>'）解回 TMDB id。复用 ownIds 这一份唯一解析入口，
@@ -483,6 +485,13 @@ export interface DaemonV2Deps {
    * `duration_sec` 守卫的部署上可能很贵。云盘部署（skipEmbeddedTier=true）建议打开。
    */
   verifyAudioTier?: () => boolean
+
+  /**
+   * #18（2026-12-21）：shifted 字幕自动校正闭环（默认关闭，缺席 = 关）。
+   * 开启后巡检查出满足门槛的高置信音频档 shifted 时，执行「平移（带 .scout-backup）→
+   * 同策略重检 → 落库」；门槛见 subtitleVerify/autoCorrect.ts 的 decideAutoCorrect。
+   */
+  verifyAutoCorrect?: () => boolean
 
   /** G-6（2026-12-10）：校验巡检的**时间门**（毫秒）。省略 → VERIFY_SWEEP_EVERY_MS（15 分钟）。
    *
@@ -3902,41 +3911,38 @@ export class ScoutDaemonV2 {
     this.verifySweepInFlight = true
     const repo = new SubtitleVerifyRepo(this.deps.db)
     const clock = () => this.deps.now?.() ?? Date.now()
-    // #5：音频兜底的代价守卫要读该文件的 size/duration_sec（按字节预算跳过 4K 重码流窗口）。
-    // 查不到行/列缺失 → 传 null，audioAlign 内部按"无预算可算"放行，由超时兜底。
-    const audioOn = this.deps.verifyAudioTier?.() === true
-    const fileMeta = (videoPath: string): { sizeBytes: number | null; durationSec: number | null } => {
-      if (!audioOn) return { sizeBytes: null, durationSec: null }
-      try {
-        const row = this.deps.db
-          .prepare('SELECT size, duration_sec FROM files WHERE path = ?')
-          .get(videoPath) as { size: number | null; duration_sec: number | null } | undefined
-        return {
-          sizeBytes: typeof row?.size === 'number' ? row.size : null,
-          durationSec: typeof row?.duration_sec === 'number' ? row.duration_sec : null,
-        }
-      } catch {
-        return { sizeBytes: null, durationSec: null }
-      }
-    }
+    // #16（2026-12-21）：共享校验执行器（与 dashboard 的 correct/revert 重检同一份实现）——
+    // 跳过内嵌轨 / 音频档 / 窗口字节预算 / 缺时长探测写回都在 verifyRunner.createVerifyRunner 里。
+    const runVerify = createVerifyRunner({
+      db: this.deps.db,
+      repo,
+      now: clock,
+      skipEmbeddedTier: () => this.deps.verifySkipEmbeddedTier?.() === true,
+      audioTier: () => this.deps.verifyAudioTier?.() === true,
+      log: (m) => this.deps.log(m),
+    })
+    const autoCorrectOn = this.deps.verifyAutoCorrect?.() === true
     void runVerifySweep({
       db: this.deps.db,
       repo,
-      verify: (c) => {
-        const meta = fileMeta(c.videoPath)
-        return verifyAndRecord(repo, c.itemId, c.videoPath, c.subtitlePath, clock(), {
-          // S-11：按部署代价决定要不要抽内嵌轨（云盘上约 30 分钟/条）。
-          skipEmbeddedTier: this.deps.verifySkipEmbeddedTier?.() === true,
-          // #5：无参考源时的音频能量窗口兜底（默认关）。
-          findAudioOffset: audioOn
-            ? (videoPath, spans) => findAudioOffset(videoPath, spans, {
-                sizeBytes: meta.sizeBytes,
-                durationSec: meta.durationSec,
-                onNote: (msg) => this.deps.log(`verify audio: ${msg}`),
-              })
-            : undefined,
-        })
-      },
+      verify: (c) => runVerify(c.itemId, c.videoPath, c.subtitlePath),
+      // #18：自动校正闭环（默认关）。onVerified 在单条 90s 超时之外跑，由 verifySweep 独立超时隔离。
+      onVerified: autoCorrectOn
+        ? async (c, outcome) => {
+            await autoCorrectShifted(
+              {
+                repo,
+                shift: (p, off) => shiftSubtitleTiming(p, off),
+                exists: (p) => existsSync(p),
+                hashSubtitle: (p) => hashSubtitleContent(p),
+                verify: (itemId, videoPath, subtitlePath) => runVerify(itemId, videoPath, subtitlePath),
+                now: clock,
+                log: (m) => this.deps.log(m),
+              },
+              { itemId: c.itemId, videoPath: c.videoPath, subtitlePath: c.subtitlePath, outcome },
+            )
+          }
+        : undefined,
       log: (m) => this.deps.log(m),
       now: clock,
       // S-7 的 v2 候选查询：注入它才读 `files`（旧查询读的三张表在生产恒 0 行）。
