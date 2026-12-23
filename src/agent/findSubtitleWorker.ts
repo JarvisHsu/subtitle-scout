@@ -239,7 +239,8 @@ export function makeFindSubtitleWorker(deps: FindSubtitleWorkerDeps) {
         stagedFiles, mediaRoot: task.mediaRoot, installedFingerprints,
         // itemId flows through so a basename collision across targets (see above) can be resolved
         // by itemId instead of defaulting to the first same-named target's outDir.
-        targets: task.targets.map(t => ({ videoFilename: t.videoFilename, outDir: dirname(t.videoPath), itemId: t.itemId })),
+        // durationSec 透传给 install_subtitle 的时长覆盖度事实（#22 / D4）；旧字段一律原样。
+        targets: task.targets.map(t => ({ videoFilename: t.videoFilename, outDir: dirname(t.videoPath), itemId: t.itemId, durationSec: t.durationSec ?? null })),
       }),
       check_episode_code_safety: makeCheckEpisodeCodeSafetyTool(),
     })
