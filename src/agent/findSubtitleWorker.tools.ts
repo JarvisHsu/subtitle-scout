@@ -531,6 +531,32 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
         }
       } catch { /* readdir 失败：fail-open，继续走 install 的 H1/路径防护 */ }
 
+      // #26：装之前先看「版本对不对」。读刚下载到临时目录的候选字幕（装完会被移走），
+      // 看最后一句话是不是明显早于影片结尾：短了 60 秒以上、并且超过片长 2% → 直接拒装。
+      // 判断不了（缺时长 / 读不出字幕）就放行，不误杀；计算异常也只当判断不了。
+      let facts: { lastCueSec: number; durationSec: number; shortfallSec: number } | undefined
+      try {
+        const dur = target.durationSec
+        if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
+          const signals = inspectSubtitle(stagedPath)
+          if (signals.cueCount > 0 && signals.lastCueMs != null) {
+            const lastCueSec = Math.round(signals.lastCueMs / 100) / 10
+            const shortfallSec = Math.round((dur - lastCueSec) * 10) / 10
+            facts = { lastCueSec, durationSec: dur, shortfallSec }
+            if (shortfallSec > Math.max(60, dur * 0.02)) {
+              console.error(
+                `[subtitle-install] duration fact REJECT: ${target.videoFilename} lastCue=${lastCueSec}s ` +
+                `duration=${dur}s shortfall=${shortfallSec}s`,
+              )
+              return {
+                error: `refusing to install: subtitle looks like a wrong/incomplete version ` +
+                  `(ends at ${lastCueSec}s, ${shortfallSec}s short of video duration ${dur}s) — pick another candidate`,
+              }
+            }
+          }
+        }
+      } catch { /* 判断不了就放行，绝不让附加检查把正常安装弄挂 */ }
+
       const result = await install(stagedPath, finalPath)
       // H1（2026-07-18 数据安全审计——防静默覆盖）：finalPath 已存在时 install() 不改名、不覆盖，
       // 原样把冲突报回来——这里把它转成给 agent 的 error 文案：agent 据此可以自行判断，比如这份
@@ -546,33 +572,15 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
       // the dedup table with content that was never actually written. null(无可提取对白)不入表——
       // 它无法作去重依据,存了也只会让后续空指纹字幕误撞。
       if (dialogueFingerprint !== null) installedFingerprints.set(fingerprintKey, dialogueFingerprint)
-      // #22 / D4：装盘时长覆盖度事实（非阻断）。候选字幕末 cue 显著短于视频时长 → 结果里带
-      // warning + facts 并写日志供排障；不阻断安装（north star #2：确定性检查只做事实记账，
-      // 不做「字幕对不对」的守门员）。缺时长或解析不出 cue → 不告警、不阻断。
-      let facts: { lastCueSec: number; durationSec: number; shortfallSec: number } | undefined
-      let warnings: string[] | undefined
-      try {
-        const dur = target.durationSec
-        if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
-          // 装盘是 rename/move：stagedPath 已经被移走，读落盘后的最终路径（同一份内容）。
-          const signals = inspectSubtitle(result.path)
-          if (signals.cueCount > 0 && signals.lastCueMs != null) {
-            const lastCueSec = Math.round(signals.lastCueMs / 100) / 10
-            const shortfallSec = Math.round((dur - lastCueSec) * 10) / 10
-            facts = { lastCueSec, durationSec: dur, shortfallSec }
-            if (shortfallSec > Math.max(60, dur * 0.02)) {
-              warnings = [
-                `duration-coverage: subtitle ends at ${lastCueSec}s, ${shortfallSec}s short of video duration ${dur}s`,
-              ]
-            }
-            console.error(
-              `[subtitle-install] duration fact: ${target.videoFilename} lastCue=${lastCueSec}s ` +
-              `duration=${dur}s shortfall=${shortfallSec}s${warnings ? ' WARN' : ''}`,
-            )
-          }
-        }
-      } catch { /* 事实是增益，不许反噬装盘成功 */ }
-      return { path: result.path, ...(facts ? { facts } : {}), ...(warnings ? { warnings } : {}) }
+      // #26：时长检查已在 install 之前完成（超阈值的上面已 return error）；成功装盘只记
+      // facts 与一行日志（不再有 warnings 字段）。
+      if (facts) {
+        console.error(
+          `[subtitle-install] duration fact: ${target.videoFilename} lastCue=${facts.lastCueSec}s ` +
+          `duration=${facts.durationSec}s shortfall=${facts.shortfallSec}s`,
+        )
+      }
+      return { path: result.path, ...(facts ? { facts } : {}) }
     },
   })
 }
