@@ -2,12 +2,13 @@ import { tool } from 'ai'
 import { z } from 'zod'
 import { join, basename, extname, dirname, resolve } from 'node:path'
 import { readFile } from 'node:fs/promises'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { runResolve, type FetchAdapter } from '../adapters/fetchLib.js'
 import { downloadDirect } from '../adapters/download/direct.js'
 import { writeSubtitle } from '../files/subtitleWriter.js'
 import { inspectSubtitle, subtitleDialogueFingerprint } from '../files/subtitleInspect.js'
+import { languageForTag, listSidecarLanguages, listTargetSidecarNames } from '../files/sidecar.js'
 import { decodeToUtf8 } from '../files/subtitleEncoding.js'
 import { install } from '../files/stagingSandbox.js'
 import { isUnderRoots } from '../core/mediaContext.js'
@@ -376,7 +377,7 @@ export interface InstallSubtitleDeps {
    *  `itemId` is optional here only so pre-fix test fixtures with no basename collision in play
    *  don't have to supply it — makeFindSubtitleWorker always passes it from task.targets, and it
    *  becomes REQUIRED at runtime the moment two targets share a basename (see resolveTarget). */
-  targets: { videoFilename: string; outDir: string; itemId?: string | null }[]
+  targets: { videoFilename: string; outDir: string; itemId?: string | null; durationSec?: number | null }[]
   /** The ONE sandbox root for this task — checked again here even though each target's outDir is
    *  already fixed (defense-in-depth, mirrors realignExecutor.ts's containingRoot/isUnderRoots use). */
   mediaRoot: string
@@ -508,6 +509,28 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
         }
       }
 
+      // #22 / D3：同语言 sidecar 幂等门。H1 只拦「同一路径同名覆盖」——不同扩展名或不同语言
+      // 写法（.zh-Hans.ass 已存在时再装 .zh-Hans.srt，或已有 .zh.ass 再装 zh-Hans）能直接绕过，
+      // 同一视频会并存两份同语言字幕。判据复用 files/sidecar.ts（语言折叠与扩展名集只此一份）。
+      // 精确同名（finalPath 已存在）留给下面的 H1 冲突文案，不抢它的语义；目录读不了时
+      // fail-open（FUSE 抖动误拒比漏拦更糟；H1 与路径防护仍在）。
+      const videoPath = join(target.outDir, target.videoFilename)
+      const wantLang = languageForTag(langTag)
+      try {
+        const names = readdirSync(target.outDir)
+        const existingLangs = listSidecarLanguages(videoPath, () => names) ?? []
+        if (existingLangs.includes(wantLang)) {
+          const others = listTargetSidecarNames(videoPath, names, new Set([wantLang]))
+            .filter((n) => join(target.outDir, n) !== finalPath)
+          if (others.length > 0) {
+            return {
+              error: `refusing to install: target already has a ${wantLang} subtitle (${others.join(', ')}) — ` +
+                `finalize without reinstalling, or pick a different language`,
+            }
+          }
+        }
+      } catch { /* readdir 失败：fail-open，继续走 install 的 H1/路径防护 */ }
+
       const result = await install(stagedPath, finalPath)
       // H1（2026-07-18 数据安全审计——防静默覆盖）：finalPath 已存在时 install() 不改名、不覆盖，
       // 原样把冲突报回来——这里把它转成给 agent 的 error 文案：agent 据此可以自行判断，比如这份
@@ -523,7 +546,33 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
       // the dedup table with content that was never actually written. null(无可提取对白)不入表——
       // 它无法作去重依据,存了也只会让后续空指纹字幕误撞。
       if (dialogueFingerprint !== null) installedFingerprints.set(fingerprintKey, dialogueFingerprint)
-      return { path: result.path }
+      // #22 / D4：装盘时长覆盖度事实（非阻断）。候选字幕末 cue 显著短于视频时长 → 结果里带
+      // warning + facts 并写日志供排障；不阻断安装（north star #2：确定性检查只做事实记账，
+      // 不做「字幕对不对」的守门员）。缺时长或解析不出 cue → 不告警、不阻断。
+      let facts: { lastCueSec: number; durationSec: number; shortfallSec: number } | undefined
+      let warnings: string[] | undefined
+      try {
+        const dur = target.durationSec
+        if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
+          // 装盘是 rename/move：stagedPath 已经被移走，读落盘后的最终路径（同一份内容）。
+          const signals = inspectSubtitle(result.path)
+          if (signals.cueCount > 0 && signals.lastCueMs != null) {
+            const lastCueSec = Math.round(signals.lastCueMs / 100) / 10
+            const shortfallSec = Math.round((dur - lastCueSec) * 10) / 10
+            facts = { lastCueSec, durationSec: dur, shortfallSec }
+            if (shortfallSec > Math.max(60, dur * 0.02)) {
+              warnings = [
+                `duration-coverage: subtitle ends at ${lastCueSec}s, ${shortfallSec}s short of video duration ${dur}s`,
+              ]
+            }
+            console.error(
+              `[subtitle-install] duration fact: ${target.videoFilename} lastCue=${lastCueSec}s ` +
+              `duration=${dur}s shortfall=${shortfallSec}s${warnings ? ' WARN' : ''}`,
+            )
+          }
+        }
+      } catch { /* 事实是增益，不许反噬装盘成功 */ }
+      return { path: result.path, ...(facts ? { facts } : {}), ...(warnings ? { warnings } : {}) }
     },
   })
 }

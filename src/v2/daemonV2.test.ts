@@ -5722,6 +5722,47 @@ describe('ScoutDaemonV2 阶段 3 · C13 sub_attempt 单调递增', () => {
     db.close()
   })
 
+  it('🔴🔴 用例7d: 装盘成功但 readdir 仍看不到新字幕 → 精确路径 stat 兜底「当场」写 covered（#22）', async () => {
+    // 线上 item 720：rclone `--dir-cache-time 30s` 下刚写入的 sidecar 可能不在目录清单里。
+    // 旧逻辑 readdir 一返回就不再 stat 复核 → 负结论 → 7 天后复核 → 次日队列重派重装。
+    const db = openDb(':memory:')
+    seedWorkbench(db, 'tmdb:1', [{ path: A }])
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      ...fakeFs({ '/media': [A] }),
+      fileExists: (p: string) => p === A || p === SUB,   // 精确路径能 stat 到刚装盘的字幕
+      readdir: () => ['E01.mkv'],                        // 目录列表缓存：只有旧清单
+      writableRoots: new Map([['/media', true]]),
+      subtitleWorker: async () => ({
+        installed: [{ itemId: 'tmdb:1/s1e1', installedPath: SUB, installedLanguage: 'zh', candidateProvider: 'assrt', candidateProviderId: 'x', reason: '' }],
+        no_safe_match: [], retry_later: [], hardsub_assumed: [],
+      }),
+    }))
+    await (daemon as any).runInspection(new AbortController().signal)
+    expect(subStatusOf(db, A)).toBe('covered')
+    db.close()
+  })
+
+  it('🔴🔴 用例7e: 装盘后两次确认都未命中 → sub_recheck_at 排 5 分钟短周期（哨兵，不是 7 天）', async () => {
+    const db = openDb(':memory:')
+    seedWorkbench(db, 'tmdb:1', [{ path: A }])
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      ...fakeFs({ '/media': [A] }),
+      fileExists: (p: string) => p === A,                // 字幕确实没落地
+      readdir: () => ['E01.mkv'],
+      writableRoots: new Map([['/media', true]]),
+      subtitleWorker: async () => ({
+        installed: [{ itemId: 'tmdb:1/s1e1', installedPath: SUB, installedLanguage: 'zh', candidateProvider: 'assrt', candidateProviderId: 'x', reason: '' }],
+        no_safe_match: [], retry_later: [], hardsub_assumed: [],
+      }),
+    }))
+    await (daemon as any).runInspection(new AbortController().signal)
+    expect(subStatusOf(db, A)).toBeNull()               // 没落地不许写 covered（R24）
+    expect(recheckAtOf(db, A)).toBe(NOW + 5 * 60 * 1000) // 5 分钟后 B 档再观察，不是 7 天
+    db.close()
+  })
+
   // 编排侧裁决（2026-08-08）：`bumpAllAsAttempt` 这条路径写的是 `sub_attempt + 1` ——
   // 它已经表态"这是一次真实尝试"。既然表了态，就必须同时归零 sub_retry_streak，
   // 否则同一次回写里自相矛盾：一边说算一次尝试、一边保留 retry_later 的豁免进度。
@@ -7721,6 +7762,75 @@ describe('observeSubtitle · R10 不可读≠没有字幕', () => {
     const row = db.prepare("SELECT sub_status FROM files WHERE path='/media/Show/E01.mkv'").get() as
       { sub_status: string | null }
     expect(row.sub_status).toBeNull()
+    db.close()
+  })
+})
+
+/** #22 / D1+D2（sidecar-install-idempotency）：装盘后的覆盖确认。
+ *
+ *  线上实测（item 720）：12-22 18:55 装 `.zh-Hans.ass` 后，当场观察拿到的是写前/缓存的目录清单
+ *  （rclone `--dir-cache-time 30s`）→ readdir 负结论 → sub_recheck_at 被推到 7 天后 →
+ *  19:09 带外扫描 B 档不再含它 → sub_status 一路 NULL → 12-23 队列因 recheck_after(+1d) 到点
+ *  重派、又装了一份 `.zh-Hans.srt`（错版，短 324s）。两条守卫分别钉：① 精确路径 stat 兜底；
+ *  ② 哨兵（0）负观察只排 5 分钟短周期。 */
+describe('observeSubtitle · #22 装盘后覆盖确认（statFallback / 哨兵短周期）', () => {
+  const V = '/media/Show/E01.mkv'
+  const SUB_AS = '/media/Show/E01.zh-Hans.ass'
+  const FIVE_MIN = 5 * 60 * 1000
+  const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000
+
+  it('readdir 看不到刚装盘的 .ass，但精确路径 stat 命中 → covered，且 sidecar_langs 含 zh-Hans', () => {
+    const db = openDb(':memory:')
+    seedFiles(db, [V])
+    db.prepare('UPDATE files SET sub_recheck_at = 0 WHERE path = ?').run(V)
+    const readdir = () => ['E01.mkv']                       // 目录列表缓存：还没看到新文件
+    const fileExists = (p: string) => p === V || p === SUB_AS
+    const daemon = new ScoutDaemonV2(mkDeps(db, { roots: ['/media'], fileExists }))
+    ;(daemon as any).observeSubtitle(V, fileExists, readdir, NOW, { statFallback: true })
+    expect(subStatusOf(db, V)).toBe('covered')
+    const langs = (db.prepare('SELECT sidecar_langs FROM files WHERE path = ?').get(V) as { sidecar_langs: string }).sidecar_langs
+    expect(JSON.parse(langs)).toEqual(['zh-Hans'])
+    expect(recheckAtOf(db, V)).toBe(NOW + SEVEN_DAYS)
+    db.close()
+  })
+
+  it('常规观察（不传 statFallback）不做精确路径兜底：readdir 负即负，不加 stat', () => {
+    const db = openDb(':memory:')
+    seedFiles(db, [V])
+    db.prepare('UPDATE files SET sub_recheck_at = ? WHERE path = ?').run(NOW - 1, V)
+    const calls: string[] = []
+    const readdir = () => ['E01.mkv']
+    const fileExists = (p: string) => { calls.push(p); return p === V || p === SUB_AS }
+    const daemon = new ScoutDaemonV2(mkDeps(db, { roots: ['/media'], fileExists }))
+    ;(daemon as any).observeSubtitle(V, fileExists, readdir, NOW)
+    expect(subStatusOf(db, V)).toBeNull()
+    expect(calls).toEqual([])                               // 常规扫描不为负观察发 stat
+    db.close()
+  })
+
+  it('装盘哨兵（sub_recheck_at=0）两次确认都未命中 → 排 5 分钟短周期，不是 7 天', () => {
+    const db = openDb(':memory:')
+    seedFiles(db, [V])
+    db.prepare('UPDATE files SET sub_recheck_at = 0 WHERE path = ?').run(V)
+    const readdir = () => ['E01.mkv']
+    const fileExists = (p: string) => p === V
+    const daemon = new ScoutDaemonV2(mkDeps(db, { roots: ['/media'], fileExists }))
+    ;(daemon as any).observeSubtitle(V, fileExists, readdir, NOW, { statFallback: true })
+    expect(subStatusOf(db, V)).toBeNull()
+    expect(recheckAtOf(db, V)).toBe(NOW + FIVE_MIN)
+    db.close()
+  })
+
+  it('普通行（非哨兵）负观察 → 仍按现状推 7 天；covered 照旧回退 NULL', () => {
+    const db = openDb(':memory:')
+    seedFiles(db, [V])
+    db.prepare("UPDATE files SET sub_status='covered', sub_recheck_at=? WHERE path = ?").run(NOW - 1, V)
+    const readdir = () => ['E01.mkv']
+    const fileExists = (p: string) => p === V
+    const daemon = new ScoutDaemonV2(mkDeps(db, { roots: ['/media'], fileExists }))
+    ;(daemon as any).observeSubtitle(V, fileExists, readdir, NOW)
+    expect(subStatusOf(db, V)).toBeNull()
+    expect(recheckAtOf(db, V)).toBe(NOW + SEVEN_DAYS)
     db.close()
   })
 })

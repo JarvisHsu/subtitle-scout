@@ -122,6 +122,11 @@ const TRACE_PRUNE_EVERY_MS = 24 * 60 * 60 * 1000
  *  目录是 115 网盘的 rclone FUSE 挂载（stat 代价放大约 46 倍）。几万文件全量复核就是把"本该
  *  秒级的机械扫描"变成跑一整天，期间删除清理与识别/字幕工作台全被堵在后面。 */
 const SUB_RECHECK_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000
+/** 装盘后立即复核（`sub_recheck_at===0` 哨兵）负观察的短周期重试（issue #22 / D2）：
+ *  目录列表延迟/缓存让当场观察看不到刚装盘的 sidecar 时，不再把 `sub_recheck_at` 一次推到
+ *  7 天——那会让该行仍留在缺字幕队列，次日 `recheck_after` 到点又被重派重装（item 720 的
+ *  一夜重装）。只对哨兵值 0 生效一次：5 分钟后的 B 档再观察，仍负才回 7 天。 */
+const IMMEDIATE_RECHECK_RETRY_MS = 5 * 60 * 1000
 /** R11：扫描发现磁盘变化后自动踢巡检的最小间隔。
  *
  *  30 → **5 分钟**（2026-12-10，G-9）。原注释说"比它更短会自激（巡检本身改库 →
@@ -1722,7 +1727,8 @@ export class ScoutDaemonV2 {
           const observeExists = this.deps.fileExists ?? ((p: string) => existsSync(p))
           for (const f of item.files) {
             try {
-              this.observeSubtitle(f.path, observeExists, observeReaddir, observeNow)
+              // #22 / D1：装盘后的当场观察加一次性精确路径兜底（readdir 缓存可能还看不到刚写入的 sidecar）
+              this.observeSubtitle(f.path, observeExists, observeReaddir, observeNow, { statFallback: true })
             } catch (e) {
               this.deps.log(`warn: 装盘后定点观察失败（隔离，下轮扫描仍会复核）: ${f.path}: ${String(e)}`)
             }
@@ -3071,6 +3077,7 @@ export class ScoutDaemonV2 {
   private observeSubtitle(
     videoPath: string, fileExists: (p: string) => boolean,
     readdir: (d: string) => string[], now: number,
+    opts?: { statFallback?: boolean },
   ): void {
     const db = this.deps.db
     const targetValues = coverageValuesFor([this.deps.targetLanguage])
@@ -3089,6 +3096,21 @@ export class ScoutDaemonV2 {
     let found = false
     if (sidecarLangs !== null) {
       found = sidecarLangs.some((l) => targetValues.has(l))
+      // #22 / D1：装盘后当场观察的一次性精确路径兜底。rclone FUSE 的目录列表有缓存
+      // （--dir-cache-time），刚写入的 sidecar 可能还不在清单里；readdir 一旦返回成功，
+      // 旧逻辑就不再 stat 复核 → 把「刚装好的字幕」读成「没有字幕」。这里用同一份判据
+      // （findExternalSidecar）对 `<stem>.<tag><ext>` 再确认一次，命中即算找到，并把命中语言
+      // 并入 sidecar_langs（避免出现 covered 而 sidecar_langs=[] 的矛盾列）。
+      // 只有装盘后当场观察传 statFallback；常规扫描 A/B 档不传（不引入每文件额外 stat）。
+      if (!found && opts?.statFallback === true) {
+        try {
+          const hit = findExternalSidecar(videoPath, tagsForLanguage(this.deps.targetLanguage), fileExists)
+          if (hit !== null) {
+            found = true
+            sidecarLangs = [...new Set([...sidecarLangs, hit.language])].sort()
+          }
+        } catch { /* stat 抖动按未命中处理：下面走负分支的短周期/7 天排期 */ }
+      }
       // 单独一条 UPDATE、且**只写这一列**：它与下面 sub_status 的写入条件不同（后者有
       // "只回退 covered"的守卫），合并会把那条守卫带到这一列上——磁盘事实的记录不该因为
       // 这一行当前是停牌态就被跳过。列缺席的旧库上静默跳过（同 judge 的动态拼列口径）。
@@ -3165,15 +3187,27 @@ export class ScoutDaemonV2 {
     }
 
     // 没扫到：只把 covered 回退成 NULL，其余状态一列不动（见上方论证）。
-    // 用 `WHERE sub_status = 'covered'` 做条件而不是先读后写：一条语句 = 一个原子写，
-    // 且天然表达了"只有 covered 会被回退"这条语义。
-    db.prepare(`UPDATE files SET sub_status = NULL, updated_at = ?
-                WHERE path = ? AND sub_status = 'covered'`).run(now, videoPath)
-    // sub_recheck_at 单独推：无论状态改没改，"这一行本轮已经复核过"这件事都成立。
-    // 合进上面那条的话，非 covered 的行（停牌态）永远推不动 sub_recheck_at → 每轮都被
-    // B 档重新选中 → B 档对停牌态退化成全量扫描，D12 的性能收益在最需要它的那批上归零。
-    db.prepare('UPDATE files SET sub_recheck_at = ? WHERE path = ?')
-      .run(now + SUB_RECHECK_INTERVAL_MS, videoPath)
+    // #22 / D2：负观察不再无条件推 7 天——`sub_recheck_at === 0` 是装盘（markInstalled）写下的
+    // 立即复核哨兵（线上全库平时 0 行），说明这一行刚装过盘、这次只是第一次确认；目录列表
+    // 延迟/缓存最常见，于是给它 5 分钟后的短周期再观察（B 档），第二次仍负才回落 7 天。
+    // 否则刚装盘的文件立刻失去复核资格，次日 `recheck_after` 到点又被队列重派重装（item 720）。
+    // 一条语句 = 一个原子写（CASE 读的是更新前的行值）：只回退 covered 的守卫原样保留，
+    // sub_recheck_at 无论状态改没改都要推进（否则 B 档会把停牌态退化成全量扫描）。
+    let wasInstallSentinel = false
+    try {
+      const row = db.prepare('SELECT sub_recheck_at FROM files WHERE path = ?').get(videoPath) as
+        { sub_recheck_at: number | null } | undefined
+      wasInstallSentinel = row?.sub_recheck_at === 0
+    } catch { /* 查不到就按普通行处置 */ }
+    db.prepare(`UPDATE files
+                   SET sub_status = CASE WHEN sub_status = 'covered' THEN NULL ELSE sub_status END,
+                       sub_recheck_at = CASE WHEN sub_recheck_at = 0 THEN ? ELSE ? END,
+                       updated_at = CASE WHEN sub_status = 'covered' THEN ? ELSE updated_at END
+                 WHERE path = ?`)
+      .run(now + IMMEDIATE_RECHECK_RETRY_MS, now + SUB_RECHECK_INTERVAL_MS, now, videoPath)
+    if (wasInstallSentinel) {
+      this.deps.log(`scan: 装盘后复核未命中目标语言字幕，${IMMEDIATE_RECHECK_RETRY_MS / 60000} 分钟后重试: ${videoPath}`)
+    }
   }
 
   /** C11 的清空名单 ∩ 库里实际有的列，且每列的"清空值"取**该列自己声明的 DEFAULT**而不是

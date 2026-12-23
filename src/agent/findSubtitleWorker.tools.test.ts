@@ -18,6 +18,9 @@ interface DownloadCandidateOutput {
 
 interface InstallSubtitleOutput {
   path: string | null
+  error?: string
+  facts?: { lastCueSec: number; durationSec: number; shortfallSec: number }
+  warnings?: string[]
 }
 
 let sandboxDir: string
@@ -981,6 +984,121 @@ describe('install_subtitle tool', () => {
       expect(second).toHaveProperty('error')
       expect((second as { error: string }).error).toMatch(/nearly identical/)
     })
+  })
+})
+
+/** #22 / D3+D4（sidecar-install-idempotency）：同语言 sidecar 幂等门 + 装盘时长覆盖度事实。
+ *  线上 item 720：`.zh-Hans.ass` 已存在时又装了一份 `.zh-Hans.srt`（短版 324s），
+ *  H1 只拦同名覆盖 → 不同扩展名/不同 tag 写法的同语言字幕可绕过；装盘也不记录时长事实。 */
+describe('install_subtitle · #22 同语言幂等门与时长覆盖度事实', () => {
+  const videoDirOf = () => {
+    const d = join(sandboxDir, 'media', 'Show')
+    mkdirSync(d, { recursive: true })
+    return d
+  }
+  function mkTool(videoDir: string, stagedPath: string, durationSec?: number | null) {
+    return makeInstallSubtitleTool({
+      stagedFiles: new Map([['h22', stagedPath]]),
+      targets: [{ videoFilename: 'Show.S01E01.mkv', outDir: videoDir, durationSec: durationSec ?? null }],
+      mediaRoot: join(sandboxDir, 'media'),
+    })
+  }
+  function mkStage(name: string, content: string): string {
+    const p = join(sandboxDir, name)
+    writeFileSync(p, content)
+    return p
+  }
+  function call(t: ReturnType<typeof makeInstallSubtitleTool>, langTag = 'zh-Hans') {
+    return t.execute!(
+      { stagedFileId: 'h22', langTag, videoFilename: null, itemId: null },
+      { toolCallId: 't', messages: [] } as any,
+    ) as Promise<InstallSubtitleOutput>
+  }
+  const SRT_MIN = '1\n00:00:01,000 --> 00:00:02,000\nHi\n'
+
+  it('已有 .zh-Hans.ass 时拒绝再装 .zh-Hans.srt（不同扩展名同语言）', async () => {
+    const videoDir = videoDirOf()
+    writeFileSync(join(videoDir, 'Show.S01E01.zh-Hans.ass'), 'existing')
+    const out = await call(mkTool(videoDir, mkStage('staged22a.srt', SRT_MIN)))
+    expect(out.error).toMatch(/already has a zh-Hans subtitle/)
+    expect(out.error).toContain('Show.S01E01.zh-Hans.ass')
+    expect(existsSync(join(videoDir, 'Show.S01E01.zh-Hans.srt'))).toBe(false)
+  })
+
+  it('同语言不同写法（已有 .zh.ass）也拦', async () => {
+    const videoDir = videoDirOf()
+    writeFileSync(join(videoDir, 'Show.S01E01.zh.ass'), 'existing')
+    const out = await call(mkTool(videoDir, mkStage('staged22b.srt', SRT_MIN)))
+    expect(out.error).toMatch(/already has a zh-Hans subtitle/)
+    expect(existsSync(join(videoDir, 'Show.S01E01.zh-Hans.srt'))).toBe(false)
+  })
+
+  it('其它语言的 sidecar 不挡安装', async () => {
+    const videoDir = videoDirOf()
+    writeFileSync(join(videoDir, 'Show.S01E01.en.srt'), 'english')
+    const out = await call(mkTool(videoDir, mkStage('staged22c.srt', SRT_MIN)))
+    expect(out.error).toBeUndefined()
+    expect(out.path).toBe(join(videoDir, 'Show.S01E01.zh-Hans.srt'))
+    expect(existsSync(out.path!)).toBe(true)
+  })
+
+  it('同一路径已存在仍走旧 H1 冲突文案（不抢语义）', async () => {
+    const videoDir = videoDirOf()
+    writeFileSync(join(videoDir, 'Show.S01E01.zh-Hans.srt'), 'existing')
+    const out = await call(mkTool(videoDir, mkStage('staged22d.srt', SRT_MIN)))
+    expect(out.error).toMatch(/refusing to overwrite existing file/)
+  })
+
+  it('候选末 cue 显著短于片长 → 照装但带 facts 与 warnings', async () => {
+    const videoDir = videoDirOf()
+    const srt = '1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n02:31:11,000 --> 02:31:13,080\nEnd\n'
+    const out = await call(mkTool(videoDir, mkStage('staged22e.srt', srt), 9397))
+    expect(out.error).toBeUndefined()
+    expect(out.facts).toEqual({ lastCueSec: 9073.1, durationSec: 9397, shortfallSec: 323.9 })
+    expect(out.warnings && out.warnings.length).toBeGreaterThan(0)
+    expect(out.warnings![0]).toMatch(/duration-coverage/)
+  })
+
+  it('正常覆盖（短 23.6 秒）→ facts 有值、无 warning', async () => {
+    const videoDir = videoDirOf()
+    const srt = '1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n02:36:11,000 --> 02:36:13,400\nEnd\n'
+    const out = await call(mkTool(videoDir, mkStage('staged22f.srt', srt), 9397))
+    expect(out.error).toBeUndefined()
+    expect(out.facts).toEqual({ lastCueSec: 9373.4, durationSec: 9397, shortfallSec: 23.6 })
+    expect(out.warnings).toBeUndefined()
+  })
+
+  it('阈值边界：shortfall=60s 不告警，61s 告警', async () => {
+    const dir60 = join(sandboxDir, 'media', 'Show60')
+    mkdirSync(dir60, { recursive: true })
+    const srt60 = '1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n00:15:39,000 --> 00:15:40,000\nEnd\n'
+    const out60 = await call(mkTool(dir60, mkStage('s60.srt', srt60), 1000))
+    expect(out60.facts?.shortfallSec).toBe(60)
+    expect(out60.warnings).toBeUndefined()
+
+    const dir61 = join(sandboxDir, 'media', 'Show61')
+    mkdirSync(dir61, { recursive: true })
+    const srt61 = '1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n00:15:38,000 --> 00:15:39,000\nEnd\n'
+    const out61 = await call(mkTool(dir61, mkStage('s61.srt', srt61), 1000))
+    expect(out61.facts?.shortfallSec).toBe(61)
+    expect(out61.warnings && out61.warnings.length).toBeGreaterThan(0)
+  })
+
+  it('缺 durationSec 或解析不出 cue → 无 facts/warnings，安装照常成功', async () => {
+    const videoDir = videoDirOf()
+    const out = await call(mkTool(videoDir, mkStage('staged22g.srt', SRT_MIN), null))
+    expect(out.error).toBeUndefined()
+    expect(out.facts).toBeUndefined()
+    expect(out.warnings).toBeUndefined()
+    expect(existsSync(out.path!)).toBe(true)
+
+    const dir2 = join(sandboxDir, 'media', 'ShowNoCue')
+    mkdirSync(dir2, { recursive: true })
+    const out2 = await call(mkTool(dir2, mkStage('staged22h.srt', 'not a subtitle'), 9397))
+    expect(out2.error).toBeUndefined()
+    expect(out2.facts).toBeUndefined()
+    expect(out2.warnings).toBeUndefined()
+    expect(existsSync(out2.path!)).toBe(true)
   })
 })
 
