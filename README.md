@@ -27,7 +27,7 @@
 - **稳定性 / 性能**：扫描与目录变更探测改异步（不再卡死事件循环）；ffprobe 探针加硬截止；boot 回填加 5 分钟墙钟预算（原来每次启动可能 3.3 小时重 I/O）；字幕读取改异步 + 超时；字幕观察目录异步预热；两次扫描间的「新片抢跑」节流从 30 分钟降到 5 分钟。
 - **片源与配额**：ASSRT token 失效（20001）熔断；轮内片源熔断（死源不再逐条重试，生产实测省 35% 预算）。
 - **识别与调度**：识别门（含 CJK 标题、高置信文件名、媒体类型双向核验、人工绑定）；字幕队列新文件优先；按需取字幕（对某部 / 某一集立即抓一次）；新文件落盘立即踢巡检；巡检进行中扫描到新文件会排队一轮；深探测间隔可配（`ROOT_PROBE_DEEP_EVERY_MIN`）。
-- **时间轴校验**：校验 sweep 接进 daemon（默认关闭，`VERIFY_SWEEP_ENABLED` 开关）；`unverifiable` 冷却窗重检；灰区 unverifiable 带分数；集号兜底（纯数字目录、中文集名「第N集」）；**音频能量窗口兜底**（`VERIFY_AUDIO_TIER`：无参考源时只解 ~65s 音频做互相关，按窗口字节预算跳过 4K 重码流；首窗解码失败/超时即止损，不再试第二窗；缺 `duration_sec` 时先 ffprobe 现探 15s 并写回 `files.duration_sec`；`VERIFY_SKIP_EMBEDDED_TIER` 云盘部署建议同开）；校正/撤销后的重检与巡检共用同一份校验策略（`verifyRunner`）；**自动校正闭环**（`VERIFY_AUTO_CORRECT`，默认关：高置信音频档 shifted → 平移并保留 `.scout-backup` → 同策略重检落库，已有备份跳过、重检失败写 `unverifiable` 兜底）。
+- **时间轴校验**：校验 sweep 接进 daemon（默认关闭，`VERIFY_SWEEP_ENABLED` 开关）；`unverifiable` 冷却窗重检；灰区 unverifiable 带分数；集号兜底（纯数字目录、中文集名「第N集」）；**音频能量窗口兜底**（`VERIFY_AUDIO_TIER`：无参考源时只解 ~65s 音频做互相关，单窗字节预算默认 **192MiB**（`VERIFY_AUDIO_MAX_WINDOW_MB` 可按部署读速调，缺省/非法回落默认），预算按 `size/duration×窗口时长` 估算，超预算跳过重码流；首窗解码失败/超时即止损，不再试第二窗；缺 `duration_sec` 时先 ffprobe 现探 15s 并写回 `files.duration_sec`；`VERIFY_SKIP_EMBEDDED_TIER` 云盘部署建议同开）；校正/撤销后的重检与巡检共用同一份校验策略（`verifyRunner`）；**自动校正闭环**（`VERIFY_AUTO_CORRECT`，默认关：高置信音频档 shifted → 平移并保留 `.scout-backup` → 同策略重检落库，已有备份跳过、重检失败写 `unverifiable` 兜底）。
 - **装盘幂等与覆盖确认**：装盘后当场观察在 readdir 负结论时加一次精确路径 stat 兜底（rclone/FUSE 目录列表缓存看不到刚写入的 sidecar 时不再误判「没有字幕」）；装盘后立即复核（`sub_recheck_at=0` 哨兵）的负观察只排 5 分钟短周期重试，不会一次推 7 天导致次日被队列重派重装；`install_subtitle` 拒绝同语言已有 sidecar 的重复安装（任意扩展名、按语言折叠判同语言），并在装盘结果里记录时长覆盖度事实（末 cue 距片长过短时带 warning，不阻断）。
 - **可观测**：`/api/v2/ready` 的 503 带人类可读原因；健康检查看媒体根可读性（防挂载断了 9 天还 healthy）；覆盖格显示「这个文件正在做什么」与最近一次找字幕的逐文件明细。
 

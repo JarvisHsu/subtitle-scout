@@ -275,8 +275,8 @@ describe('findAudioOffset（编排 + 共识）', () => {
   it('字节预算守卫：窗口估算 > 预算 → 直接跳过，一次 decode 都不调', async () => {
     let called = 0
     const r = await findAudioOffset('/v.mkv', truePattern, {
-      // 8GB / 5000s = 1.6MB/s × 65s ≈ 104MB > 64MB 预算
-      sizeBytes: 8 * 1024 ** 3,
+      // #24：默认预算 192MiB。16GB / 5000s = 3.2MB/s × 65s ≈ 208MB > 192MiB 预算 → 跳过
+      sizeBytes: 16 * 1024 ** 3,
       durationSec: 5000,
       decode: async (_p, startSec, durSec) => {
         called++
@@ -285,7 +285,38 @@ describe('findAudioOffset（编排 + 共识）', () => {
     })
     expect(r).toBeNull()
     expect(called).toBe(0)
-    expect(AUDIO_MAX_WINDOW_BYTES).toBe(64 * 1024 * 1024)
+    expect(AUDIO_MAX_WINDOW_BYTES).toBe(192 * 1024 * 1024)
+  })
+
+  it('#24：4K WEB-DL 估算 168MiB（9.88GB / 3824s × 65s）在 192MiB 默认预算内 → 正常进入解码', async () => {
+    let called = 0
+    const r = await findAudioOffset('/v.mkv', truePattern, {
+      sizeBytes: Math.round(9.88 * 1000 ** 3),
+      durationSec: 3824,
+      decode: async (_p, startSec, durSec) => {
+        called++
+        return synthPcm(startSec * 1000, durSec * 1000, activeOf(truePattern))
+      },
+    })
+    expect(called).toBeGreaterThan(0)
+    expect(r).not.toBeNull()
+    expect(r!.offsetMs).toBe(0)
+  })
+
+  it('显式 maxWindowBytes（如 env 改成 64MiB）时按覆盖值跳过', async () => {
+    let called = 0
+    const r = await findAudioOffset('/v.mkv', truePattern, {
+      // 8GB / 5000s = 1.6MB/s × 65s ≈ 104MB：默认 192 放行，64MiB 覆盖下跳过
+      sizeBytes: 8 * 1024 ** 3,
+      durationSec: 5000,
+      maxWindowBytes: 64 * 1024 * 1024,
+      decode: async (_p, startSec, durSec) => {
+        called++
+        return synthPcm(startSec * 1000, durSec * 1000, activeOf(truePattern))
+      },
+    })
+    expect(r).toBeNull()
+    expect(called).toBe(0)
   })
 
   it('字节预算内（1080p 5.5Mbps × 65s ≈ 45MB）→ 正常测', async () => {

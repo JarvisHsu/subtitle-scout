@@ -23,11 +23,20 @@ import {
   VERIFY_SKIP_EMBEDDED_TIER_ENV,
   VERIFY_AUDIO_TIER_ENV,
   VERIFY_AUTO_CORRECT_ENV,
+  VERIFY_AUDIO_MAX_WINDOW_MB_ENV,
+  audioMaxWindowBytesFromEnv,
 } from '../subtitleVerify/verifyRunner.js'
 
 // 常量/解析口已移入 subtitleVerify/verifyRunner.ts（dashboard 也要用，不能从 CLI 接线模块 import）；
 // 这里重导出保持既有调用方与测试的 import 路径不变。
-export { envFlag, VERIFY_SKIP_EMBEDDED_TIER_ENV, VERIFY_AUDIO_TIER_ENV, VERIFY_AUTO_CORRECT_ENV }
+export {
+  envFlag,
+  VERIFY_SKIP_EMBEDDED_TIER_ENV,
+  VERIFY_AUDIO_TIER_ENV,
+  VERIFY_AUTO_CORRECT_ENV,
+  VERIFY_AUDIO_MAX_WINDOW_MB_ENV,
+  audioMaxWindowBytesFromEnv,
+}
 
 export interface WatchWiringArgs {
   db: ScoutDb
@@ -163,6 +172,8 @@ export function buildDaemonV2Deps(args: WatchWiringArgs): DaemonV2Deps {
     verifySkipEmbeddedTier: () => envFlag(process.env[VERIFY_SKIP_EMBEDDED_TIER_ENV]),
     // #5（2026-12-20）：无参考源时的音频能量窗口兜底（见 subtitleVerify/audioAlign.ts）。
     verifyAudioTier: () => envFlag(process.env[VERIFY_AUDIO_TIER_ENV]),
+    // #24（2026-12-23）：音频窗口字节预算覆盖（MB，正数；缺省/非法返回 null → 默认 192MiB）。
+    verifyAudioMaxWindowBytes: () => audioMaxWindowBytesFromEnv(process.env),
     // #18（2026-12-21）：shifted 字幕自动校正闭环（默认关；写用户文件，默认绝不能开）。
     verifyAutoCorrect: () => envFlag(process.env[VERIFY_AUTO_CORRECT_ENV]),
     // G-6：巡检时间门可由 env 覆盖（分钟）。缺省/非法/≤0 一律返回 undefined，

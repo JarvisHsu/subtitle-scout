@@ -100,15 +100,23 @@ export const AUDIO_STRONG_PROMINENCE = 0.15
 export const AUDIO_AGREEMENT_MS = 600
 
 /**
- * 单窗口的字节预算（默认 64 MiB）。
+ * 单窗口的字节预算（默认 **192 MiB**；#24 / audio-window-budget，2026-12-23）。
  *
- * 实测（2026-12-20，115 冷读 /mnt/quark）：1080p WEB-DL（5.5 Mbps）65 秒窗 ≈ 45 MB ⇒ 10~20s；
- * 4K WEB-DL（15 Mbps）≈ 120 MB ⇒ 50~70s（逼近 90s 单条超时）；4K UHD REMUX（60~80 Mbps）
- * ≈ 500~700 MB ⇒ 3 分钟以上（实测 120s 解不完）。超预算直接跳过，返回 null（不产出假结论）。
- * 预算按 `sizeBytes / durationSec * 解码时长` 估算（两条元数据都可得时才估算；缺任一 → 放行，
- * 由 itemTimeoutMs 兜底）。
+ * 历史（2026-12-20 观测，已按 2026-12-23 实测更正阈值）：当天记录 1080p WEB-DL（5.5 Mbps）
+ * 65 秒窗 ≈ 45 MB ⇒ 10~20s；4K WEB-DL（15 Mbps）≈ 120 MB ⇒ 50~70s（逼近 90s 单条超时）；
+ * 4K UHD REMUX（60~80 Mbps）≈ 500~700 MB ⇒ 3 分钟以上（实测 120s 解不完）。当时据此定 64 MiB。
+ *
+ * 2026-12-23 在 115 容器内用与 decodeAudioWindow 相同的 ffmpeg 参数冷读复测（两次输出均
+ * 1,040,000 B = 65s×8kHz×16bit 齐全）：
+ *   · The.Expanse.S06E06 2160p WEB-DL（9.88GB/3823.7s → 均 20.7 Mbps，估算 168 MiB）⇒ **13.3s**
+ *   · Marvel's The Punisher S01E13 2160p WEBRip（13.62GB/3250s → 均 33.5 Mbps，估算 260 MiB）⇒ **25.3s**
+ * → 64 MiB 阈值把 64–192 MiB 档（线上 130 条 4K WEB-DL）全部挡在音频兜底之外，而它们实际只需
+ *   十几秒。默认改为 192 MiB（最慢实测 ~≤18s，留足 30s 单窗超时余量）；260 MiB 档 25.3s 贴近
+ *   上限，不纳入默认，部署可用 env `VERIFY_AUDIO_MAX_WINDOW_MB` 按链路速度覆盖。
+ * 超预算仍直接跳过、返回 null（不产出假结论）。预算按 `sizeBytes / durationSec * 解码时长`
+ * 估算（两条元数据都可得时才估算；缺任一 → 放行，由 itemTimeoutMs 兜底）。
  */
-export const AUDIO_MAX_WINDOW_BYTES = 64 * 1024 * 1024
+export const AUDIO_MAX_WINDOW_BYTES = 192 * 1024 * 1024
 
 /** ffmpeg 单窗解码的墙钟超时。到点不再等它（见 decodeAudioWindow 的实现注释）。
  *
