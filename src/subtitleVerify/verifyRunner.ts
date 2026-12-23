@@ -33,6 +33,20 @@ export const VERIFY_AUDIO_TIER_ENV = 'VERIFY_AUDIO_TIER'
 /** 自动校正闭环的 env 名（默认关；见 autoCorrect.ts）。 */
 export const VERIFY_AUTO_CORRECT_ENV = 'VERIFY_AUTO_CORRECT'
 
+/** 音频兜底单窗口字节预算的可选 env 名（单位 MB，支持小数；#24 / audio-window-budget）。
+ *  缺省/空/非数字/≤0 一律回落默认（`AUDIO_MAX_WINDOW_BYTES` = 192MiB），绝不让拼错的 env
+ *  把预算变成 0（全部跳过）或 NaN（比较恒 false → 全部放行）。 */
+export const VERIFY_AUDIO_MAX_WINDOW_MB_ENV = 'VERIFY_AUDIO_MAX_WINDOW_MB'
+
+/** 解析 `VERIFY_AUDIO_MAX_WINDOW_MB`（MB）→ 字节；非法/缺省返回 null（调用方用默认值）。 */
+export function audioMaxWindowBytesFromEnv(env: NodeJS.ProcessEnv): number | null {
+  const raw = env[VERIFY_AUDIO_MAX_WINDOW_MB_ENV]
+  if (raw === undefined || raw.trim() === '') return null
+  const mb = Number(raw)
+  if (!Number.isFinite(mb) || mb <= 0) return null
+  return Math.round(mb * 1024 * 1024)
+}
+
 /**
  * 环境变量布尔开关的**唯一**解析口。
  *
@@ -48,14 +62,17 @@ export function envFlag(raw: string | undefined): boolean {
 /** ffprobe 现探时长的硬上限（毫秒）。ffprobe 正常 ~4s（4K 冷读，115 实测）；超时按探不到处理。 */
 export const DURATION_PROBE_TIMEOUT_MS = 15_000
 
-/** 从 env 读部署级校验策略（跳过内嵌轨 / 音频档）。dashboard 与 watchWiring 共用同一映射。 */
+/** 从 env 读部署级校验策略（跳过内嵌轨 / 音频档 / 音频窗口字节预算）。dashboard 与 watchWiring
+ *  共用同一映射。字段名与 `VerifyRunnerDeps` 对齐（dashboard 直接 `...verifyPolicyFromEnv(env)` 展开）。 */
 export function verifyPolicyFromEnv(env: NodeJS.ProcessEnv): {
   skipEmbeddedTier: () => boolean
   audioTier: () => boolean
+  audioMaxWindowBytes: () => number | null
 } {
   return {
     skipEmbeddedTier: () => envFlag(env[VERIFY_SKIP_EMBEDDED_TIER_ENV]),
     audioTier: () => envFlag(env[VERIFY_AUDIO_TIER_ENV]),
+    audioMaxWindowBytes: () => audioMaxWindowBytesFromEnv(env),
   }
 }
 
@@ -66,6 +83,9 @@ export interface VerifyRunnerDeps {
   skipEmbeddedTier: () => boolean
   /** 每次调用现读。true → 无参考源时走音频能量窗口兜底 + 窗口字节预算守卫。 */
   audioTier: () => boolean
+  /** 每次调用现读。音频窗口字节预算（字节）；null/缺席 → 用 `AUDIO_MAX_WINDOW_BYTES`（192MiB）。
+   *  来源：env `VERIFY_AUDIO_MAX_WINDOW_MB`（见 `audioMaxWindowBytesFromEnv`）。测试可注入。 */
+  audioMaxWindowBytes?: () => number | null
   now?: () => number
   /** 内部诊断日志（verify audio: …）。 */
   log?: (msg: string) => void
@@ -175,6 +195,9 @@ export function createVerifyRunner(deps: VerifyRunnerDeps): VerifyRunner {
       }
     }
 
+    // #24 / audio-window-budget：窗口字节预算可由部署 env 覆盖（每次调用现读，口径同 audioTier）。
+    // 仅在显式给出正值时把 maxWindowBytes 传给 findAudioOffset；null → 不传键，用其默认 192MiB。
+    const maxWindowBytes = deps.audioMaxWindowBytes?.() ?? null
     const opts: VerifySubtitleOpts = {
       skipEmbeddedTier: deps.skipEmbeddedTier() === true,
       findAudioOffset: audioOn
@@ -183,6 +206,7 @@ export function createVerifyRunner(deps: VerifyRunnerDeps): VerifyRunner {
               sizeBytes: meta.sizeBytes,
               durationSec,
               onNote: (msg) => deps.log?.(`verify audio: ${msg}`),
+              ...(maxWindowBytes != null ? { maxWindowBytes } : {}),
             })
         : undefined,
     }

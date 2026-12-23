@@ -9,6 +9,8 @@ import {
   VERIFY_AUTO_CORRECT_ENV,
   VERIFY_AUDIO_TIER_ENV,
   VERIFY_SKIP_EMBEDDED_TIER_ENV,
+  VERIFY_AUDIO_MAX_WINDOW_MB_ENV,
+  audioMaxWindowBytesFromEnv,
 } from './verifyRunner.js'
 import type { VerifyOutcome, VerifySubtitleOpts } from './verifySubtitle.js'
 import type { SpeechSpan } from './alignDetect.js'
@@ -78,12 +80,27 @@ describe('verifyRunner（#16/#17：共享校验执行器 + 缺时长探测写回
     const p = verifyPolicyFromEnv(env)
     expect(p.skipEmbeddedTier()).toBe(false)
     expect(p.audioTier()).toBe(false)
+    expect(p.audioMaxWindowBytes()).toBeNull()
     env[VERIFY_SKIP_EMBEDDED_TIER_ENV] = '1'
     env[VERIFY_AUDIO_TIER_ENV] = 'true'
     expect(p.skipEmbeddedTier()).toBe(true)
     expect(p.audioTier()).toBe(true)
     env[VERIFY_AUTO_CORRECT_ENV] = '1'
     expect(envFlag(env[VERIFY_AUTO_CORRECT_ENV])).toBe(true)
+    env[VERIFY_AUDIO_MAX_WINDOW_MB_ENV] = '256'
+    expect(p.audioMaxWindowBytes()).toBe(256 * 1024 * 1024)
+  })
+
+  it('audioMaxWindowBytesFromEnv：#24 正数 MB 换算字节；缺省/空/非法/≤0 一律 null（回落默认）', () => {
+    expect(audioMaxWindowBytesFromEnv({})).toBeNull()
+    expect(audioMaxWindowBytesFromEnv({ [VERIFY_AUDIO_MAX_WINDOW_MB_ENV]: '' })).toBeNull()
+    expect(audioMaxWindowBytesFromEnv({ [VERIFY_AUDIO_MAX_WINDOW_MB_ENV]: '  ' })).toBeNull()
+    for (const bad of ['abc', '0', '-5', 'NaN', 'Infinity']) {
+      expect(audioMaxWindowBytesFromEnv({ [VERIFY_AUDIO_MAX_WINDOW_MB_ENV]: bad }), bad).toBeNull()
+    }
+    expect(audioMaxWindowBytesFromEnv({ [VERIFY_AUDIO_MAX_WINDOW_MB_ENV]: '64' })).toBe(64 * 1024 * 1024)
+    expect(audioMaxWindowBytesFromEnv({ [VERIFY_AUDIO_MAX_WINDOW_MB_ENV]: ' 192.5 ' }))
+      .toBe(Math.round(192.5 * 1024 * 1024))
   })
 
   it('开关关闭：skipEmbeddedTier=false 且不传 findAudioOffset（与旧行为一致）', async () => {
@@ -104,8 +121,8 @@ describe('verifyRunner（#16/#17：共享校验执行器 + 缺时长探测写回
   })
 
   it('开关打开：skipEmbeddedTier=true 且 findAudioOffset 带窗口字节预算（重码流被预算跳过，不 spawn ffmpeg）', async () => {
-    // 4GB / 2000s ≈ 2.1MB/s × 65s ≈ 136MB > 64MB → 预算跳过
-    seedFile('/m/big.mkv', { size: 4 * 1024 ** 3, duration: 2000 })
+    // #24：默认预算 192MiB。8GB / 2000s ≈ 4.3MB/s × 65s ≈ 260MB > 192MB → 预算跳过
+    seedFile('/m/big.mkv', { size: 8 * 1024 ** 3, duration: 2000 })
     const { spy, opts } = capturedOpts()
     const run = createVerifyRunner({
       db, repo, log,
@@ -119,7 +136,42 @@ describe('verifyRunner（#16/#17：共享校验执行器 + 缺时长探测写回
     expect(typeof opts[0]!.findAudioOffset).toBe('function')
     const audio = await opts[0]!.findAudioOffset!('/m/big.mkv', spans())
     expect(audio).toBeNull()
+    expect(logs.some((l) => l.includes('skipped: window') && l.includes('budget 192MB'))).toBe(true)
+  })
+
+  it('#24：VERIFY_AUDIO_MAX_WINDOW_MB=64 覆盖预算 → 136MB 的 4K 条目被跳过（budget 64MB）', async () => {
+    seedFile('/m/mid.mkv', { size: 4 * 1024 ** 3, duration: 2000 }) // ≈136MB
+    const { spy, opts } = capturedOpts()
+    const env: NodeJS.ProcessEnv = {
+      [VERIFY_SKIP_EMBEDDED_TIER_ENV]: '1',
+      [VERIFY_AUDIO_TIER_ENV]: '1',
+      [VERIFY_AUDIO_MAX_WINDOW_MB_ENV]: '64',
+    }
+    const run = createVerifyRunner({
+      db, repo, log,
+      ...verifyPolicyFromEnv(env),
+      now: () => 5000,
+      verifyRecord: spy as never,
+    })
+    await run('ep3', '/m/mid.mkv', '/m/mid.zh-Hans.srt')
+    const audio = await opts[0]!.findAudioOffset!('/m/mid.mkv', spans())
+    expect(audio).toBeNull()
     expect(logs.some((l) => l.includes('skipped: window') && l.includes('budget 64MB'))).toBe(true)
+  })
+
+  it('#24：默认 192MiB 下 136MB 的 4K 条目不再被预算跳过（走真实音频窗口路径）', async () => {
+    seedFile('/m/mid2.mkv', { size: 4 * 1024 ** 3, duration: 2000 }) // ≈136MB ≤ 192MiB
+    const { spy, opts } = capturedOpts()
+    const run = createVerifyRunner({
+      db, repo, log,
+      skipEmbeddedTier: () => true,
+      audioTier: () => true,
+      now: () => 5000,
+      verifyRecord: spy as never,
+    })
+    await run('ep4', '/m/mid2.mkv', '/m/mid2.zh-Hans.srt')
+    await opts[0]!.findAudioOffset!('/m/mid2.mkv', spans())
+    expect(logs.some((l) => l.includes('skipped: window'))).toBe(false)
   })
 
   it('缺 duration_sec + 有 size：probe 一次 → 写回 files.duration_sec → 第二次调用不再 probe', async () => {

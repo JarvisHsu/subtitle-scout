@@ -492,6 +492,12 @@ export interface DaemonV2Deps {
   verifyAudioTier?: () => boolean
 
   /**
+   * #24（2026-12-23）：音频兜底单窗口字节预算（字节）的可选覆盖；缺席/null → verifyRunner
+   * 用默认 `AUDIO_MAX_WINDOW_BYTES`（192MiB）。watchWiring 从 env `VERIFY_AUDIO_MAX_WINDOW_MB` 读。
+   */
+  verifyAudioMaxWindowBytes?: () => number | null
+
+  /**
    * #18（2026-12-21）：shifted 字幕自动校正闭环（默认关闭，缺席 = 关）。
    * 开启后巡检查出满足门槛的高置信音频档 shifted 时，执行「平移（带 .scout-backup）→
    * 同策略重检 → 落库」；门槛见 subtitleVerify/autoCorrect.ts 的 decideAutoCorrect。
@@ -3953,6 +3959,8 @@ export class ScoutDaemonV2 {
       now: clock,
       skipEmbeddedTier: () => this.deps.verifySkipEmbeddedTier?.() === true,
       audioTier: () => this.deps.verifyAudioTier?.() === true,
+      // #24：窗口字节预算覆盖（env VERIFY_AUDIO_MAX_WINDOW_MB，缺省 null → 默认 192MiB）
+      audioMaxWindowBytes: () => this.deps.verifyAudioMaxWindowBytes?.() ?? null,
       log: (m) => this.deps.log(m),
     })
     const autoCorrectOn = this.deps.verifyAutoCorrect?.() === true

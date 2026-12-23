@@ -59,6 +59,8 @@ services:
       VERIFY_SWEEP_ENABLED: ${VERIFY_SWEEP_ENABLED:-}
       VERIFY_SKIP_EMBEDDED_TIER: ${VERIFY_SKIP_EMBEDDED_TIER:-}
       VERIFY_AUDIO_TIER: ${VERIFY_AUDIO_TIER:-}
+      # 音频兜底单窗字节预算（MB，可选；缺省/非法回落默认 192MiB，#24）。
+      VERIFY_AUDIO_MAX_WINDOW_MB: ${VERIFY_AUDIO_MAX_WINDOW_MB:-}
       # 自动校正闭环（issue #18）：默认关；开启后高置信 shifted 自动平移（带备份）并重检。
       VERIFY_AUTO_CORRECT: ${VERIFY_AUTO_CORRECT:-}
       SCAN_INTERVAL_MS: ${SCAN_INTERVAL_MS:-}
