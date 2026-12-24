@@ -165,6 +165,9 @@ export async function autoCorrectShifted(
   const { itemId, videoPath, subtitlePath, outcome } = input
   const decision = decideAutoCorrect(outcome)
   if (!decision.eligible) {
+    // v49：门槛不足也要留一行日志（spec「每次自动校正尝试 MUST 输出一行日志（含跳过原因）」）；
+    // 否则补课对把握不够的旧记录试完在日志里完全看不见，回归时无从判断它是否评估过。
+    deps.log(`auto-correct: item=${itemId} skipped: ${decision.reason}`)
     return { applied: false, reason: decision.reason }
   }
   const offsetMs = outcome.offsetMs as number

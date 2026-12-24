@@ -3967,7 +3967,9 @@ export class ScoutDaemonV2 {
     void runVerifySweep({
       db: this.deps.db,
       repo,
-      verify: (c) => runVerify(c.itemId, c.videoPath, c.subtitlePath),
+      // v49：补课候选（已判 shifted、没评估过自动校正）带 force —— 跳过 needsRecheck
+      // 的「哈希没变就跳过」；其它候选不带，行为与之前一致。
+      verify: (c) => runVerify(c.itemId, c.videoPath, c.subtitlePath, { force: c.force === true }),
       // #18：自动校正闭环（默认关）。onVerified 在单条 90s 超时之外跑，由 verifySweep 独立超时隔离。
       onVerified: autoCorrectOn
         ? async (c, outcome) => {
@@ -3983,8 +3985,13 @@ export class ScoutDaemonV2 {
               },
               { itemId: c.itemId, videoPath: c.videoPath, subtitlePath: c.subtitlePath, outcome },
             )
+            // v49：这次 shifted 结论已经评估过自动校正（无论修没修）。只标仍为 shifted 的行；
+            // 校正成功且重检变成 aligned/unverifiable 时，repo 的 SQL 守卫会自然 0 行。
+            if (outcome.verdict === 'shifted') repo.markAutoCorrectAttempted(c.itemId, clock())
           }
         : undefined,
+      // v49：只在自动校正开启时把「已判 shifted、没评估过自动校正」的旧记录纳入候选补课。
+      repairStaleShifted: autoCorrectOn,
       log: (m) => this.deps.log(m),
       now: clock,
       // S-7 的 v2 候选查询：注入它才读 `files`（旧查询读的三张表在生产恒 0 行）。

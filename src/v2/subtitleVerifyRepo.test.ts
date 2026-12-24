@@ -43,6 +43,7 @@ describe('SubtitleVerifyRepo', () => {
         subtitle_hash: 'hash-a',
         checked_at: 1000,
         detail: 'ref=embedded: track 0 (500 cues)',
+        auto_correct_attempted_at: null,
       })
     })
 
@@ -261,6 +262,40 @@ describe('SubtitleVerifyRepo', () => {
       repo.upsertVerifyResult({ ...shifted, itemId: 'tmdb:100/s1e2' })
       repo.deleteForItem('tmdb:100/s1e1')
       expect(repo.getVerifyResult('tmdb:100/s1e2')).not.toBeNull()
+    })
+  })
+
+  // v49（旧 shifted 自动校正补课）：每行一条「已评估」标记，新结论写入时清回 NULL。
+  describe('markAutoCorrectAttempted（v49）', () => {
+    it('把 shifted 行标上已评估时刻', () => {
+      repo.upsertVerifyResult(shifted)
+      repo.markAutoCorrectAttempted('tmdb:100/s1e1', 7777)
+      expect(repo.getVerifyResult('tmdb:100/s1e1')?.auto_correct_attempted_at).toBe(7777)
+    })
+
+    it('非 shifted 行（aligned / unverifiable）不被标记', () => {
+      repo.upsertVerifyResult({ ...shifted, itemId: 'tmdb:100/s1e2', verdict: 'aligned', offsetMs: null })
+      repo.upsertVerifyResult({ ...shifted, itemId: 'tmdb:100/s1e3', verdict: 'unverifiable', offsetMs: null })
+      repo.markAutoCorrectAttempted('tmdb:100/s1e2', 7777)
+      repo.markAutoCorrectAttempted('tmdb:100/s1e3', 7777)
+      expect(repo.getVerifyResult('tmdb:100/s1e2')?.auto_correct_attempted_at).toBeNull()
+      expect(repo.getVerifyResult('tmdb:100/s1e3')?.auto_correct_attempted_at).toBeNull()
+    })
+
+    it('没有该行时静默无事发生（不抛错）', () => {
+      expect(() => repo.markAutoCorrectAttempted('tmdb:999/s9e9', 7777)).not.toThrow()
+    })
+
+    it('写入新结论（覆盖同 item）把已评估标记清回 NULL —— 新测量=新机会', () => {
+      repo.upsertVerifyResult(shifted)
+      repo.markAutoCorrectAttempted('tmdb:100/s1e1', 7777)
+      repo.upsertVerifyResult({ ...shifted, subtitleHash: 'hash-b', checkedAt: 9000 })
+      expect(repo.getVerifyResult('tmdb:100/s1e1')).toMatchObject({
+        verdict: 'shifted',
+        subtitle_hash: 'hash-b',
+        checked_at: 9000,
+        auto_correct_attempted_at: null,
+      })
     })
   })
 })

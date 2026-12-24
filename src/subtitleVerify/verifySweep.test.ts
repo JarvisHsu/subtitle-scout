@@ -274,6 +274,50 @@ describe('verifySweep', () => {
       expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW)).toEqual([])
     })
 
+    // ── v49：旧 shifted 自动校正补课候选（只在 repairStaleShifted=true 时生效）────────
+    const seedShifted = (id: number, tier: string | null, opts: { attemptedAt?: number | null } = {}): void => {
+      db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, offset_ms, score, reference_tier, subtitle_path, subtitle_hash, checked_at, detail, auto_correct_attempted_at) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+        .run(String(id), 'shifted', -2900, 0.66, tier, '/m/x.zh-Hans.srt', 'h', 1000, 'seeded', opts.attemptedAt ?? null)
+    }
+
+    it('v49：默认（不传 repairStaleShifted）旧 shifted 不选——自动校正关着时行为不变', () => {
+      const id = seedFile('/m/st0.mkv', 'covered', '["zh-Hans"]')
+      seedShifted(id, 'audio')
+      expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW)).toEqual([])
+    })
+
+    it('v49：repairStaleShifted=true → 未评估过的 audio 档 shifted 入选并带 force: true', () => {
+      const id = seedFile('/m/st1.mkv', 'covered', '["zh-Hans"]')
+      seedShifted(id, 'audio')
+      const got = selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW, { repairStaleShifted: true })
+      expect(got).toHaveLength(1)
+      expect(got[0]).toMatchObject({ itemId: String(id), videoPath: '/m/st1.mkv', force: true })
+    })
+
+    it('v49：sibling/embedded 档 shifted、已评估过的 shifted、aligned 都不进补课候选', () => {
+      const sib = seedFile('/m/st2.mkv', 'covered', '["zh-Hans"]')
+      const emb = seedFile('/m/st3.mkv', 'covered', '["zh-Hans"]')
+      const done = seedFile('/m/st4.mkv', 'covered', '["zh-Hans"]')
+      const al = seedFile('/m/st5.mkv', 'covered', '["zh-Hans"]')
+      seedShifted(sib, 'sibling')
+      seedShifted(emb, 'embedded')
+      seedShifted(done, 'audio', { attemptedAt: 123 })
+      db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, score, reference_tier, subtitle_path, subtitle_hash, checked_at, detail) VALUES (?,?,?,?,?,?,?,?)`)
+        .run(String(al), 'aligned', 0.9, 'audio', '/m/x.zh-Hans.srt', 'h', 1000, 'seeded')
+      expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW, { repairStaleShifted: true })).toEqual([])
+    })
+
+    it('v49：普通候选（无结论）不带 force；补课候选与普通候选可同时选出', () => {
+      const old = seedFile('/m/st6.mkv', 'covered', '["zh-Hans"]')
+      seedShifted(old, 'audio')
+      seedFile('/m/new1.mkv', 'covered', '["zh-Hans"]')
+      const got = selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW, { repairStaleShifted: true })
+      const byPath = Object.fromEntries(got.map((c) => [c.videoPath, c]))
+      expect(byPath['/m/st6.mkv']?.force).toBe(true)
+      expect(byPath['/m/new1.mkv']).toBeDefined()
+      expect('force' in byPath['/m/new1.mkv']!).toBe(false)
+    })
+
     it('批次上限与 limit<=0 同旧口径', () => {
       for (let i = 0; i < 5; i++) seedFile(`/m/f${i}.mkv`, 'covered', '["zh-Hans"]')
       expect(selectVerifyCandidatesFromFiles(db, 3, resolveSidecar)).toHaveLength(3)
@@ -663,5 +707,23 @@ describe('runVerifySweep：onVerified 后处理钩子（#18）', () => {
     expect(res.failed).toBe(0)
     expect(res.checked).toBe(1)
     expect(logs.some((l) => l.includes('后处理失败'))).toBe(false)
+  })
+
+  it('v49：repairStaleShifted=true 时旧 shifted 入选、带 force 并打复核日志；默认不选', async () => {
+    seed('/m/10.mkv')
+    db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, offset_ms, score, reference_tier, subtitle_path, subtitle_hash, checked_at, detail) VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run('1', 'shifted', -2900, 0.66, 'audio', '/m/10.zh-Hans.srt', 'hash', 1000, 'seeded')
+    // 默认（补课关闭）：旧 shifted 不是候选
+    const off = vi.fn(async (_c: VerifyCandidate) => outcome())
+    const r0 = await runVerifySweep(make({ verify: off }))
+    expect(off).not.toHaveBeenCalled()
+    expect(r0.checked).toBe(0)
+    // 开启补课：选出来且 force=true，日志有复核行
+    const seen: VerifyCandidate[] = []
+    const on = vi.fn(async (c: VerifyCandidate) => { seen.push(c); return outcome() })
+    const r1 = await runVerifySweep(make({ verify: on, repairStaleShifted: true }))
+    expect(r1.checked).toBe(1)
+    expect(seen[0]!.force).toBe(true)
+    expect(logs.some((l) => l.includes('复核旧 shifted 结论') && l.includes('item=1'))).toBe(true)
   })
 })

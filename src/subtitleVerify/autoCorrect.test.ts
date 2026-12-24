@@ -231,12 +231,13 @@ describe('autoCorrectShifted（#18 自动校正执行器）', () => {
     expect(upsert.mock.calls[0]![0].detail).toContain('recheck returned no outcome')
   })
 
-  it('不满足门槛：applied=false，文件/库/校验都不动', async () => {
-    const { deps } = mkDeps()
+  it('不满足门槛：applied=false，文件/库/校验都不动，并输出一行 skipped 日志（v49）', async () => {
+    const { deps, logs } = mkDeps()
     const bad = twoWindow({ offsetMs: 400 })
     const r = await autoCorrectShifted(deps, input(bad))
     expect(r.applied).toBe(false)
     expect(deps.shift).not.toHaveBeenCalled()
     expect(deps.verify).not.toHaveBeenCalled()
+    expect(logs.some((l) => l.includes('auto-correct: item=ep1 skipped:') && l.includes('400ms'))).toBe(true)
   })
 })

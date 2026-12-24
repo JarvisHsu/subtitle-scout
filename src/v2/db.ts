@@ -140,7 +140,9 @@ CREATE TABLE subtitle_verify (      -- v28（字幕时间轴校验）：检测�
   subtitle_hash TEXT,               -- 内容哈希：字幕文件被替换后据此判定旧结论作废需重检。
                                     -- NULL=当时算不出（文件读不动）→ needsRecheck 一律判 true
   checked_at INTEGER NOT NULL,
-  detail TEXT                       -- 内部诊断字符串（参考源选中了谁、其余为何落选）
+  detail TEXT,                      -- 内部诊断字符串（参考源选中了谁、其余为何落选）
+  auto_correct_attempted_at INTEGER  -- v49：自动校正补课已评估时刻（毫秒）；NULL=尚未评估过自动校正。
+                                    -- 写新结论（upsertVerifyResult）会清回 NULL，见仓库层注释。
 );
 CREATE INDEX subtitle_verify_verdict ON subtitle_verify(verdict);  -- listShifted 的批量查询
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);  -- schema_version, last_reconcile_at 等
@@ -1682,6 +1684,27 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
          WHERE id = NEW.id AND covered_at IS NULL;
       END
     `)
+  },
+  // v49（旧 shifted 自动校正补课，2026-12-24）：subtitle_verify 加 auto_correct_attempted_at。
+  //
+  // 作用：巡检打开自动校正后，把「已判 shifted、audio 档、还没评估过自动校正」的旧记录补课
+  // 一次；每条只评估一次（够把握→平移重检；不够→留下标记不再反复重检）。NULL=尚未评估，
+  // 非 NULL=已评估时刻（毫秒）。写入新结论时由 upsertVerifyResult 清回 NULL（新测量=新机会）。
+  //
+  // 纯条件式 ADD COLUMN（不建新表、不触发 12 步重建；同 v45/v46/v48 口径），
+  // 条件式表存在性 + 列存在性双检查：迁移链会流经没有 subtitle_verify 表的早期库形状。
+  (db) => {
+    const exists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'subtitle_verify'")
+      .get()
+    if (!exists) return
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(subtitle_verify)').all() as Array<{ name: string }>)
+        .map((c) => c.name),
+    )
+    if (!columns.has('auto_correct_attempted_at')) {
+      db.exec('ALTER TABLE subtitle_verify ADD COLUMN auto_correct_attempted_at INTEGER')
+    }
   },
 ]
 

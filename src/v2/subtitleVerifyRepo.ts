@@ -143,6 +143,8 @@ export interface SubtitleVerifyRow {
   subtitle_hash: string | null
   checked_at: number
   detail: string | null
+  /** v49：自动校正补课已评估时刻（毫秒）；NULL=尚未评估。`SELECT *` 会带出该列。 */
+  auto_correct_attempted_at?: number | null
 }
 
 /** Plan C（spec §4.1）：shifted 行 + 媒体标识的 join 行。**刻意不是 `SubtitleVerifyRow` 的
@@ -186,8 +188,8 @@ export class SubtitleVerifyRepo {
       .prepare(
         `INSERT INTO subtitle_verify
            (item_id, verdict, offset_ms, score, reference_tier,
-            subtitle_path, subtitle_hash, checked_at, detail)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            subtitle_path, subtitle_hash, checked_at, detail, auto_correct_attempted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
          ON CONFLICT(item_id) DO UPDATE SET
            verdict = excluded.verdict,
            offset_ms = excluded.offset_ms,
@@ -196,7 +198,8 @@ export class SubtitleVerifyRepo {
            subtitle_path = excluded.subtitle_path,
            subtitle_hash = excluded.subtitle_hash,
            checked_at = excluded.checked_at,
-           detail = excluded.detail`,
+           detail = excluded.detail,
+           auto_correct_attempted_at = NULL`,
       )
       // 刻意**全列无条件覆盖**，不用 COALESCE 保护旧值（对照 libraryRepo.upsertSeries 的
       // 富化语义）：一次新检测是对同一问题的完整重新回答，把上一轮的 offset_ms 留在
@@ -218,6 +221,19 @@ export class SubtitleVerifyRepo {
     return (this.db
       .prepare(`SELECT * FROM subtitle_verify WHERE item_id = ?`)
       .get(itemId) as SubtitleVerifyRow | undefined) ?? null
+  }
+
+  /**
+   * v49：标记这条记录已经评估过自动校正补课（避免 sweep 对同一旧 shifted 反复重检）。
+   *
+   * 带 `AND verdict = 'shifted'` 守卫：自动校正成功后重检会把行改写为 aligned/unverifiable
+   * （upsert 已把该列清回 NULL），此时本 UPDATE 自然 0 行，不会给别的结论贴标记。
+   * 只更新、不报错：没这行或不是 shifted 都视作无事发生。
+   */
+  markAutoCorrectAttempted(itemId: string, at: number): void {
+    this.db
+      .prepare(`UPDATE subtitle_verify SET auto_correct_attempted_at = ? WHERE item_id = ? AND verdict = 'shifted'`)
+      .run(at, itemId)
   }
 
   /** UI 需要知道"哪些集有问题"——即哪些集要显示红芯片 + 校正入口。
