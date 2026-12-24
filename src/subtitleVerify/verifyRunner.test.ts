@@ -272,4 +272,21 @@ describe('verifyRunner（#16/#17：共享校验执行器 + 缺时长探测写回
     await run2('ep8', '/m/h.mkv', '/m/h.zh-Hans.srt')
     expect(spy2).toHaveBeenCalledTimes(1)
   })
+
+  it('v49：runOpts.force 只在本轮显式 force 时进入 VerifySubtitleOpts（其它情况 opts 无 force 键）', async () => {
+    const { spy, opts } = capturedOpts()
+    const run = createVerifyRunner({
+      db, repo, log,
+      skipEmbeddedTier: () => true,
+      audioTier: () => false,
+      verifyRecord: spy as never,
+    })
+    await run('ep9', '/m/i.mkv', '/m/i.zh-Hans.srt')
+    await run('ep9', '/m/i.mkv', '/m/i.zh-Hans.srt', { force: true })
+    await run('ep9', '/m/i.mkv', '/m/i.zh-Hans.srt', { force: false })
+    expect(spy).toHaveBeenCalledTimes(3)
+    expect('force' in opts[0]!).toBe(false)
+    expect(opts[1]!.force).toBe(true)
+    expect('force' in opts[2]!).toBe(false)
+  })
 })

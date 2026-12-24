@@ -106,6 +106,13 @@ export interface VerifySubtitleOpts {
    * `unverifiable`，不假装验过。
    */
   findAudioOffset?: (videoPath: string, ours: readonly SpeechSpan[]) => Promise<AudioAlignFinding | null>
+  /**
+   * v49（旧 shifted 自动校正补课）：**只有 `verifyAndRecord` 读它**——为 true 时跳过
+   * `repo.needsRecheck` 的「路径/哈希未变则无需重检」跳过判据，强制重新测量并落新结论。
+   * `verifySubtitleAlignment` 忽略本字段。只有巡检的补课候选（verdict='shifted' 且未评估过
+   * 自动校正）传它；其它所有路径一律不传，行为与之前完全一致。
+   */
+  force?: boolean
 }
 
 /** 无法验证的统一构造口。**三个内部字段一律清空**（除已知的 tier/hash）：
@@ -294,6 +301,7 @@ export async function verifySubtitleAlignment(
  * 跳过是硬需求而非优化：参考源 ① 层最坏要串行 spawn 数条 ffmpeg（数分钟量级），
  * 每轮巡检对全库每一集重跑一遍会把这个"顺手校验"变成拖垮巡检的主要成本。
  * 判据完全在 repo.needsRecheck 里（路径 + 内容哈希），本函数不自己发明第二套。
+ * 唯一例外：`opts.force === true`（旧 shifted 自动校正补课）跳过该判据强制重检，见字段注释。
  */
 export async function verifyAndRecord(
   repo: SubtitleVerifyRepo,
@@ -307,7 +315,7 @@ export async function verifyAndRecord(
   // 先只算哈希（纯读一个文本文件，恒快）问一句要不要重检——不能先跑完整检测再判断，
   // 那样"跳过"就一点成本也没省下。
   const subtitleHash = await hashSubtitle(subtitlePath)
-  if (!repo.needsRecheck(itemId, subtitlePath, subtitleHash)) return null
+  if (opts?.force !== true && !repo.needsRecheck(itemId, subtitlePath, subtitleHash)) return null
 
   // 哈希已算出，复用它避免第二次读盘：注入一个直接返回该值的实现，其余 opts 原样透传。
   const outcome = await verifySubtitleAlignment(videoPath, subtitlePath, {

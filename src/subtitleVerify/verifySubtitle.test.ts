@@ -347,6 +347,7 @@ describe('verifyAndRecord — 检测并落库', () => {
       subtitle_hash: 'hash-a',
       checked_at: 5000,
       detail: 'ref=embedded: embedded track 0 (500 cues)',
+      auto_correct_attempted_at: null,
     })
   })
 
@@ -423,6 +424,29 @@ describe('verifyAndRecord — 检测并落库', () => {
         hashSubtitle: async () => { hashCalls++; return 'hash-a' },
       })
       expect(hashCalls).toBe(1)
+    })
+
+    it('force: true → 同路径同哈希也强制重检并覆盖（v49 旧 shifted 自动校正补课）', async () => {
+      await verifyAndRecord(repo, 'tmdb:1/s1e1', '/v.mkv', '/s.srt', 5000, opts({ score: 0.95, offsetMs: -2900 }))
+      repo.markAutoCorrectAttempted('tmdb:1/s1e1', 6000)
+      // 不传 force：照旧跳过，本轮不碰库
+      let detectCalls = 0
+      const skipped = await verifyAndRecord(repo, 'tmdb:1/s1e1', '/v.mkv', '/s.srt', 9000, {
+        ...opts({ score: 0.95, offsetMs: -2900 }),
+        detect: () => { detectCalls++; return { offsetMs: -2900, score: 0.95 } },
+      })
+      expect(skipped).toBeNull()
+      expect(detectCalls).toBe(0)
+      expect(repo.getVerifyResult('tmdb:1/s1e1')).toMatchObject({ checked_at: 5000, auto_correct_attempted_at: 6000 })
+      // 传 force：强制重检、覆盖落库，并把「已评估」标记清回 NULL
+      const forced = await verifyAndRecord(repo, 'tmdb:1/s1e1', '/v.mkv', '/s.srt', 9000, {
+        ...opts({ score: 0.95, offsetMs: -2900 }),
+        force: true,
+      })
+      expect(forced?.verdict).toBe('shifted')
+      expect(repo.getVerifyResult('tmdb:1/s1e1')).toMatchObject({
+        verdict: 'shifted', offset_ms: -2900, checked_at: 9000, auto_correct_attempted_at: null,
+      })
     })
   })
 

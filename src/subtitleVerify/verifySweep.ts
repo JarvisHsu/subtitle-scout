@@ -184,6 +184,12 @@ export interface VerifyCandidate {
   itemId: string
   videoPath: string
   subtitlePath: string
+  /**
+   * v49（旧 shifted 自动校正补课）：true = 这条是「已判 shifted、没评估过自动校正」的旧记录，
+   * 调用方校验时 MUST 传 `{ force: true }`（跳过 needsRecheck 的「哈希没变就跳过」）——
+   * 否则 verifyAndRecord 直接 return null，onVerified 不会被调用，补课静默失效。
+   */
+  force?: boolean
 }
 
 /** 最小 DB 接口（只要能 prepare，同 daemon 既有的 lib.db 用法）。 */
@@ -300,18 +306,33 @@ export function selectVerifyCandidatesFromFiles(
   limit: number,
   resolveSidecar: (videoPath: string, sidecarLangs: string | null) => string | null,
   now: number = Date.now(),
+  opts?: {
+    /**
+     * v49（旧 shifted 自动校正补课）：true 时把「verdict='shifted'、audio 档、还没评估过
+     * 自动校正（auto_correct_attempted_at IS NULL）」的旧记录也选为候选并标 `force: true`。
+     * 只在自动校正开启时由调用方传 true；关着时行为与改动前完全一致（shifted 不复活）。
+     * 限定 audio 档：decideAutoCorrect 只接受 audio（sibling/embedded 选进来永远不满足门槛）。
+     */
+    repairStaleShifted?: boolean
+  },
 ): VerifyCandidate[] {
   if (limit <= 0) return []
+  const repair = opts?.repairStaleShifted === true
+  const staleShiftedClause = repair
+    ? `\n               OR (v.verdict = 'shifted' AND v.reference_tier = 'audio' AND v.auto_correct_attempted_at IS NULL)`
+    : ''
   const rows = db
     .prepare(
       // `unverifiable` 不永久排除：冷却窗过了要能重检（见 VERIFY_RECHECK_UNVERIFIABLE_MS 的论证）。
-      // `aligned` / `shifted` 仍然排除——它们是有信息的结论。
-      `SELECT CAST(f.id AS TEXT) AS item_id, f.path AS video_path, f.sidecar_langs AS sidecar_langs
+      // `aligned` / `shifted` 默认排除——它们是有信息的结论。唯一例外是 v49 的补课：
+      // 自动校正开启时，未评估过自动校正的 audio 档 shifted 旧记录重回候选（见 opts 注释）。
+      `SELECT CAST(f.id AS TEXT) AS item_id, f.path AS video_path, f.sidecar_langs AS sidecar_langs,
+              v.verdict AS verdict
          FROM files f
          LEFT JOIN subtitle_verify v ON v.item_id = CAST(f.id AS TEXT)
         WHERE f.sub_status = 'covered'
           AND (v.item_id IS NULL
-               OR (v.verdict = 'unverifiable' AND v.checked_at < ?))
+               OR (v.verdict = 'unverifiable' AND v.checked_at < ?)${staleShiftedClause})
         -- #4（2026-12-20）：**新装字幕优先**。原来 ORDER BY f.id：新片装上的字幕排在
         -- 400+ 条存量后面，而开启音频兜底档后每条要 20~40s、一轮只处理十几条（8 分钟预算）
         -- ⇒ 新字幕要等几小时才被校验——与「新加的片尽快拿到正确的字幕」相悖。
@@ -319,7 +340,12 @@ export function selectVerifyCandidatesFromFiles(
         -- DESC 里自动排最后（老数据/没触发过 trigger 的），同刻用 id 兜底保持确定顺序。
         ORDER BY f.covered_at DESC, f.id`,
     )
-    .all(now - VERIFY_RECHECK_UNVERIFIABLE_MS) as Array<{ item_id: string; video_path: string; sidecar_langs: string | null }>
+    .all(now - VERIFY_RECHECK_UNVERIFIABLE_MS) as Array<{
+      item_id: string
+      video_path: string
+      sidecar_langs: string | null
+      verdict: string | null
+    }>
 
   const out: VerifyCandidate[] = []
   for (const r of rows) {
@@ -331,7 +357,13 @@ export function selectVerifyCandidatesFromFiles(
       subtitlePath = null
     }
     if (!subtitlePath) continue
-    out.push({ itemId: r.item_id, videoPath: r.video_path, subtitlePath })
+    out.push({
+      itemId: r.item_id,
+      videoPath: r.video_path,
+      subtitlePath,
+      // 只有补课分支选出的 shifted 才 force；普通候选（无行/冷却到期）的对象形状不变。
+      ...(repair && r.verdict === 'shifted' ? { force: true } : {}),
+    })
   }
   return out
 }
@@ -385,6 +417,11 @@ export interface VerifySweepDeps {
    * 灰度靠这一个开关，而不是改旧函数的契约——旧函数仍有 15 条测试钉着它的历史语义。
    */
   resolveSidecar?: (videoPath: string, sidecarLangs: string | null) => string | null
+  /**
+   * v49（旧 shifted 自动校正补课）：仅当自动校正开启时传 true——让候选查询把「已判 shifted、
+   * audio 档、未评估过自动校正」的旧记录选出来（带 force: true）。缺省 false = 与旧行为一致。
+   */
+  repairStaleShifted?: boolean
 }
 
 export interface VerifySweepResult {
@@ -432,7 +469,9 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
   // v2 候选查询（注入 resolveSidecar 即启用）。不注入时保持旧行为，见 VerifySweepDeps 的说明。
   const nowAt = deps.now()
   const candidates = deps.resolveSidecar
-    ? selectVerifyCandidatesFromFiles(deps.db, maxItems, deps.resolveSidecar, nowAt)
+    ? selectVerifyCandidatesFromFiles(deps.db, maxItems, deps.resolveSidecar, nowAt, {
+        repairStaleShifted: deps.repairStaleShifted === true,
+      })
     : selectVerifyCandidates(deps.db, maxItems)
   if (candidates.length === 0) return result
 
@@ -451,6 +490,10 @@ export async function runVerifySweep(deps: VerifySweepDeps): Promise<VerifySweep
     }
     // 串行 await：绝不并行（软路由 IO 抢占，见文件头）。
     try {
+      // v49：补课候选在日志里先亮一行，回归时能一眼看出哪几条旧 shifted 被复核。
+      if (c.force === true) {
+        deps.log(`verify sweep: 复核旧 shifted 结论 item=${c.itemId}（自动校正补课）`)
+      }
       const outcome = await withTimeout(
         deps.verify(c),
         itemTimeoutMs,

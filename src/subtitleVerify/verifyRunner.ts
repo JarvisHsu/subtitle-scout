@@ -101,6 +101,9 @@ export type VerifyRunner = (
   itemId: string,
   videoPath: string,
   subtitlePath: string,
+  /** v49：`force: true` → 跳过 needsRecheck 的「哈希未变就跳过」，强制重新测量并落库
+   *  （只由巡检对旧 shifted 补课候选传入；不传时行为与原来完全一致）。 */
+  runOpts?: { force?: boolean },
 ) => Promise<VerifyOutcome | null>
 
 /** 硬截止：到点按失败（resolve null）处理，**不等**底层 promise 收尾。
@@ -163,7 +166,7 @@ export function createVerifyRunner(deps: VerifyRunnerDeps): VerifyRunner {
     }
   }
 
-  return async (itemId, videoPath, subtitlePath) => {
+  return async (itemId, videoPath, subtitlePath, runOpts) => {
     const audioOn = deps.audioTier()
     const meta = readMeta(videoPath)
     let durationSec = meta.durationSec
@@ -209,6 +212,8 @@ export function createVerifyRunner(deps: VerifyRunnerDeps): VerifyRunner {
               ...(maxWindowBytes != null ? { maxWindowBytes } : {}),
             })
         : undefined,
+      // v49：只在显式 force 时加键——不传时 opts 对象形状与改动前完全一致。
+      ...(runOpts?.force === true ? { force: true } : {}),
     }
     return verifyRecord(deps.repo, itemId, videoPath, subtitlePath, now(), opts)
   }
