@@ -56,9 +56,10 @@ cd web && npx tsc --noEmit && npx vitest run
 
 ## 五、文档
 
-- 新的用户可见行为：`README.md` 的中英两段都要改。
+- 根目录 `README.md` 是一页大白话（面向使用者）：用户能看到的行为/边界有变化时顺手改它。
+- 完整说明书 `docs/manual.md`（原 README 全文，中英两段）：涉及安装步骤、环境变量、FAQ 的变化要中英两段同步改。
 - 凭据流程变更：`docs/GET_CREDENTIALS.md` 与 `docs/GET_CREDENTIALS.en.md` 同步改。
-- 新配置项：写进 README 的环境变量表与 `.env.example`。
+- 新配置项：写进 `docs/manual.md` 的环境变量表与 `.env.example`。
 
 ## 六、代码风格
 
