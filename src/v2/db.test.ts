@@ -45,8 +45,8 @@ describe('db 基座', () => {
     // v28（字幕时间轴校验落库：subtitle_verify 表）后是 '21'；v29（jobs.lease_started_at
     // 稳定 claim 锚点，修活动页秒表冻结）后是 '22'。
     // …v30..v45 一路追加（各自的推进理由写在对应 entry 头注释，这里不复制）。
-    // D-4（identify_gate_version，2026-09-18）后是 '43'；D-5（work_id_source，2026-09-18）后是 '44'；v48/v49 后是 '46'。
-    expect(db.prepare("select value from meta where key='schema_version'").get()).toEqual({ value: '46' })
+    // D-4（identify_gate_version，2026-09-18）后是 '43'；D-5（work_id_source，2026-09-18）后是 '44'；v48/v49 后是 '46'；v50（#33 装盘后复核阶梯）后是 '47'。
+    expect(db.prepare("select value from meta where key='schema_version'").get()).toEqual({ value: '47' })
   })
   it('v49：subtitle_verify 带 auto_correct_attempted_at 列（条件式迁移；老库补列由迁移链覆盖）', () => {
     const db = openDb(':memory:')
@@ -54,10 +54,19 @@ describe('db 基座', () => {
     expect(cols).toContain('auto_correct_attempted_at')
     db.close()
   })
+  it('v50：files 带 sub_observe_misses 列（可空整数，默认 NULL；老库补列由迁移链覆盖）', () => {
+    const db = openDb(':memory:')
+    const info = db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string; type: string; dflt_value: unknown }>
+    const col = info.find((c) => c.name === 'sub_observe_misses')
+    expect(col).toBeDefined()
+    expect(col?.type).toBe('INTEGER')
+    expect(col?.dflt_value).toBeNull()
+    db.close()
+  })
   it('重复打开幂等（不重跑建表）', () => {
     const p = join(mkdtempSync(join(tmpdir(), 'scout-')), 'scout.db')
     openDb(p).close(); const db2 = openDb(p)
-    expect(db2.prepare("select value from meta where key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db2.prepare("select value from meta where key='schema_version'").get()).toEqual({ value: '47' })
   })
 
   it('pre-fold 老库(schema_version 1-8 缺 v9 折叠表)迁移失败 → 人话错误而非裸 SQL', () => {
@@ -226,7 +235,7 @@ describe('db 基座', () => {
     expect(freshCols).toEqual(expect.arrayContaining([
       'retry_count', 'next_retry_at', 'probe_mtime', 'probe_size',
     ]))
-    expect(fresh.prepare("select value from meta where key='schema_version'").get()).toEqual({ value: '46' })
+    expect(fresh.prepare("select value from meta where key='schema_version'").get()).toEqual({ value: '47' })
     fresh.close()
 
     // migrate from prior (schema_version 13 = v20 终态，无负缓存列)
@@ -249,7 +258,7 @@ describe('db 基座', () => {
     expect(cols).toEqual(expect.arrayContaining([
       'retry_count', 'next_retry_at', 'probe_mtime', 'probe_size',
     ]))
-    expect(db.prepare("select value from meta where key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("select value from meta where key='schema_version'").get()).toEqual({ value: '47' })
     // 存量行默认：retry_count=0，其余可空
     expect(db.prepare('SELECT retry_count, next_retry_at, probe_mtime, probe_size FROM parked_paths WHERE path = ?')
       .get('/media/a.mkv')).toEqual({
@@ -286,7 +295,7 @@ describe('db 基座', () => {
     expect(db.prepare('SELECT id, started_at, decision, llm_calls, assrt_calls FROM runs').get()).toEqual({
       id: 1, started_at: 123, decision: 'translate:held', llm_calls: null, assrt_calls: null,
     })
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
   })
 
   it('v23：translate_glossaries 表存在;v15 老库升级后可用', () => {
@@ -298,7 +307,7 @@ describe('db 基座', () => {
     const cols = (db.prepare('PRAGMA table_info(translate_glossaries)').all() as { name: string }[]).map((c) => c.name)
     expect(cols).toEqual(['series_key', 'terms_json', 'updated_at'])
     db.prepare("INSERT INTO translate_glossaries VALUES ('tmdb:1', '[]', 1)").run()
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     db.close()
   })
 
@@ -355,7 +364,7 @@ describe('db 基座', () => {
     raw.close()
 
     const db = openDb(p)
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     // 表建出来且可写
     expect(() =>
       db.prepare(
@@ -371,7 +380,7 @@ describe('db 基座', () => {
 
     // 幂等：重开不重跑（版本门），且即便重跑 IF NOT EXISTS 也不炸
     const db2 = openDb(p)
-    expect(db2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     db2.close()
   })
 
@@ -405,7 +414,7 @@ describe('db 基座', () => {
     raw.close()
 
     const db = openDb(p)
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     // 列被补出来
     const cols = new Set(
       (db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name: string }>).map((c) => c.name),
@@ -423,7 +432,7 @@ describe('db 基座', () => {
 
     // 幂等：重开不重跑（版本门到 '22' 就停），即便 guard 再跑一遍也因列已存在而跳过 ALTER，不炸
     const db2 = openDb(p)
-    expect(db2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     db2.close()
   })
 
@@ -580,7 +589,7 @@ describe('db 基座', () => {
     const db = openDb(dbPath)
 
     // v14 形状库（seeded schema_version '6'）经 openDb 会连跑 v15+v16+v17+v18+v19+详情页富化 六条迁移到 '12'。
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     expect(db.prepare(`SELECT * FROM episodes WHERE id = 'tmdb:100/s1e1'`).get()).toMatchObject({
       series_id: 'tmdb:100', season: 1, episode: 1, name: 'Ep1', path: '/media/ep1.mkv',
       sub_status: 'covered', updated_at: 5000,
@@ -704,7 +713,7 @@ describe('db 基座', () => {
     const db = openDb(dbPath)
 
     // v16 形状库（seeded schema_version '8'）经 openDb 只需再跑 v17+v18+v19+详情页富化 四条迁移到 '12'。
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     // 存量 item_files 行原样存活，不丢数据不串列。
     expect(db.prepare(`SELECT item_id, path, added_at FROM item_files WHERE path = '/media/ep1-replica.mkv'`).get())
       .toEqual({ item_id: 'tmdb:100/s1e1', path: '/media/ep1-replica.mkv', added_at: 6000 })
@@ -798,7 +807,7 @@ describe('db 基座', () => {
     const db = openDb(dbPath)
 
     // v17 形状库（seeded schema_version '9'）经 openDb 只需再跑 v18+v19+详情页富化 三条迁移到 '12'。
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     // 存量 episodes/subtitles/movies 行原样存活，不丢数据不串列——这正是本次修复要堵的事故的
     // 对立面：迁移本身绝不能是又一个"整库索引批量误删"的来源。
     expect(db.prepare(`SELECT * FROM episodes WHERE id = 'tmdb:100/s1e1'`).get()).toMatchObject({
@@ -903,7 +912,7 @@ describe('db 基座', () => {
     const db = openDb(dbPath)
 
     // v18 形状库（seeded schema_version '10'）经 openDb 只需再跑 v19+详情页富化 两条迁移到 '12'。
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
 
     // W2：确诊双前缀被剥掉第一层，只留原始 provider:providerId。
     expect(db.prepare(`SELECT provider_ref FROM subtitles WHERE item_id = 'tmdb:100/s3e11'`).get())
@@ -984,7 +993,7 @@ describe('v25 migration: parked_paths raw data columns', () => {
     // 后的全量重判触发器：清 needs_subtitle + skip_reason 让 judge 重判，纯机械零 LLM；
     // 刻意不碰 sub_status——R24/D10 理由链仍成立，僵尸 handoff 行由 TRANSLATE_QUEUE_WHERE
     // 的 needs_subtitle=1 闸挡在取件口外）后 41 条；v-next（works.overview_zh 双列，2026-09-01）后 42 条，落库值随之是 '42'。
-    expect(MIGRATIONS.length).toBe(46)
+    expect(MIGRATIONS.length).toBe(47)
 
     // Insert a parked path with raw data（embedded_langs 与 episodes/movies 同构：JSON 数组串）
     db.prepare(`
@@ -1681,7 +1690,7 @@ describe('v39 迁移：notifications 表（R-F3）', () => {
     raw.close()
 
     const db = openDb(file)
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     // 表真的在（不是"迁移没抛错"——那在表压根没建的实现下同样成立）
     expect(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications'").get(),
@@ -1979,7 +1988,7 @@ describe('v44 迁移：特典重判触发器 + DROP extras_exemptions', () => {
     raw.close()
 
     const db = openDb(file)
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     // 三行**全部**回到"未判"——judge 下一轮会照新规则重判它们。
     const rows = db.prepare('SELECT path, needs_subtitle, skip_reason FROM files ORDER BY path').all()
     expect(rows).toEqual([
@@ -2036,7 +2045,7 @@ describe('v44 迁移：特典重判触发器 + DROP extras_exemptions', () => {
     `)
     raw.close()
     const db = openDb(file)   // 连 files 表都没有，也不许抛
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     db.close()
   })
 
@@ -2047,7 +2056,7 @@ describe('v44 迁移：特典重判触发器 + DROP extras_exemptions', () => {
     raw.close()
     const db1 = openDb(file); db1.close()
     const db2 = openDb(file)   // 第二次打开：版本已到最新（v46 已含），迁移不再跑
-    expect(db2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db2.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     expect(db2.prepare('SELECT needs_subtitle FROM files WHERE path = ?').get('/media/x.mkv'))
       .toEqual({ needs_subtitle: null })
     db2.close()
@@ -2123,7 +2132,7 @@ describe('v46 迁移：判需重判触发器（needs_subtitle + skip_reason 清 
     raw.close()
 
     const db = openDb(file)
-    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '46' })
+    expect(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()).toEqual({ value: '47' })
     const rows = db.prepare('SELECT path, needs_subtitle, skip_reason FROM files ORDER BY path').all()
     expect(rows).toEqual([
       { path: '/media/dxd-s01e01.mkv', needs_subtitle: null, skip_reason: null },

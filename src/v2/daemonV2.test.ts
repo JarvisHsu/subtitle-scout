@@ -2094,6 +2094,10 @@ function recheckAtOf(db: ReturnType<typeof openDb>, path: string): number | null
   return (db.prepare('SELECT sub_recheck_at FROM files WHERE path = ?').get(path) as { sub_recheck_at: number | null }).sub_recheck_at
 }
 
+function missesOf(db: ReturnType<typeof openDb>, path: string): number | null {
+  return (db.prepare('SELECT sub_observe_misses FROM files WHERE path = ?').get(path) as { sub_observe_misses: number | null }).sub_observe_misses
+}
+
 // ── P4（第 55 轮，2026-09-23）：编号重复字幕要**独立于 7 天观察窗**被清掉 ──────────────
 // 生产实测：全库 15 个 `(n)` 文件，其中 14 个与规范件逐字节相同（可清），mtime 是 4~5 天前，
 // 而它们所在行的 `sub_recheck_at` 还有 2~3 天才到点 ⇒ 清理挂在 observeSubtitle 里，
@@ -3140,6 +3144,8 @@ describe('runSubtitleWorkDir · runs 记账', () => {
       installed: [{ itemId: 'tmdb:42/s1e1', installedPath: '/media/Show/S01E01.zh-Hans.srt', installedLanguage: 'zh', candidateProvider: 'assrt', candidateProviderId: 'x', reason: 'ok' }],
       no_safe_match: [], retry_later: [], hardsub_assumed: [],
     }
+    // #33：装盘回写必须把复核阶梯计数清零（新装盘 = 阶梯从头开始）
+    db.prepare('UPDATE files SET sub_observe_misses = 3 WHERE path = ?').run(E1)
     await runSubtitleWorkDir(db, async () => {
       traceBus.publish({ runKey, seq: 1, tool: 'search_source', argsSummary: '{}', resultSummary: '', tookMs: 1, at: Date.now() })
       return report as any
@@ -3148,6 +3154,7 @@ describe('runSubtitleWorkDir · runs 记账', () => {
     expect((db.prepare('SELECT COUNT(*) c FROM runs').get() as { c: number }).c).toBe(0)
     expect(traceBus.snapshot(runKey)).toEqual([])          // 排空了（防残留随 runKey 累积）
     expect(recheckAtOf(db, E1)).toBe(0)                     // 装盘回写照常（立即复核哨兵）
+    expect(missesOf(db, E1)).toBe(0)                        // #33：阶梯计数清零
     db.close()
   })
 
@@ -7509,6 +7516,64 @@ describe('ScoutDaemonV2.requestInspect · 手动点火', () => {
     db.close()
   })
 
+  it('🔴 #32：删除的目录只报一次变化并从基线清掉（不再每拍都当成"还在变"）', async () => {
+    // 线上 12-25 删了 3 部片后每 5 分钟报「3 处变化 → 踢一脚扫描」刷了 270+ 次：旧实现 next 从 prev
+    // 复制后只 set 不清，被删目录的键永远留在基线里 ⇒ 每一趟都命中「prev 有、sig 没有」。
+    // 这里走深档（d2）——生产上被删的顶层目录键正是深档建出来的（ROOT_PROBE_DEEP_EVERY_MIN=5）。
+    const db = openDb(':memory:')
+    let disk: Record<string, string[]> = {
+      '/media': ['Keep', 'Gone'],
+      '/media/Keep': ['A.mkv'],
+      '/media/Gone': ['B.mkv'],
+      '/media/Gone/Sub': ['C.mkv'],
+    }
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      writableRoots: new Map([['/media', true]]),
+      readdir: (d: string) => disk[d.replace(/\\/g, '/')] ?? [],
+    }))
+    expect(await (daemon as any).probeRootsChangedAsync(2)).toEqual([]) // 建基线
+
+    disk = { '/media': ['Keep'], '/media/Keep': ['A.mkv'] } // 删掉 Gone
+    const first = ((await (daemon as any).probeRootsChangedAsync(2)) as string[]).map((p) => p.replace(/\\/g, '/'))
+    expect(first.filter((p) => p === '/media/Gone')).toHaveLength(1) // 只报一次
+    expect(first).not.toContain('/media/Gone/Sub')                   // 子孙键不重复报
+    expect(first.filter((p) => p.includes('/media/Gone/'))).toEqual([])
+
+    // 下一趟必须安静——这就是线上刷屏的那条回归
+    expect(await (daemon as any).probeRootsChangedAsync(2)).toEqual([])
+    db.close()
+  })
+
+  it('🔴 #32：读取目录失败不算被删——保留基线、不误报删除', async () => {
+    const db = openDb(':memory:')
+    let failShow = false
+    const disk: Record<string, string[]> = {
+      '/media': ['Show'],
+      '/media/Show': ['E01.mkv'],
+    }
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      writableRoots: new Map([['/media', true]]),
+      readdir: (d: string) => {
+        const k = d.replace(/\\/g, '/')
+        if (failShow && k === '/media/Show') throw new Error('fuse jitter')
+        return disk[k] ?? []
+      },
+    }))
+    expect(await (daemon as any).probeRootsChangedAsync(2)).toEqual([]) // 建基线
+
+    failShow = true
+    expect(await (daemon as any).probeRootsChangedAsync(2)).toEqual([]) // 名字还在父列表里 → 不是删除
+
+    failShow = false
+    disk['/media/Show'] = ['E01.mkv', 'E02.mkv'] // 恢复正常后它的列表变化仍按正常规则报一次
+    const after = ((await (daemon as any).probeRootsChangedAsync(2)) as string[]).map((p) => p.replace(/\\/g, '/'))
+    expect(after).toContain('/media/Show')
+    expect(await (daemon as any).probeRootsChangedAsync(2)).toEqual([])
+    db.close()
+  })
+
   it('🔴 workPermitted=false 时 requestInspect 不得吞掉待处理的 requestScan', async () => {
     // requestScan 故意不看 workPermitted（wizard 加根也要立刻看见文件）。
     // 点火被闸住时只该丢掉 inspect 标志，scan 标志必须留给下一圈。
@@ -7831,6 +7896,64 @@ describe('observeSubtitle · #22 装盘后覆盖确认（statFallback / 哨兵�
     ;(daemon as any).observeSubtitle(V, fileExists, readdir, NOW)
     expect(subStatusOf(db, V)).toBeNull()
     expect(recheckAtOf(db, V)).toBe(NOW + SEVEN_DAYS)
+    db.close()
+  })
+
+  it('#33：阶梯逐级拉长——misses 1/2/3/4 分别排 30 分钟/2 小时/1 天/7 天并推进计数', () => {
+    const cases: Array<[number, number, number]> = [
+      [1, 30 * 60 * 1000, 2],
+      [2, 2 * 60 * 60 * 1000, 3],
+      [3, 24 * 60 * 60 * 1000, 4],
+      [4, SEVEN_DAYS, 0], // 阶梯走完：回到 7 天常规轮转并清零
+    ]
+    for (const [misses, delayMs, nextMisses] of cases) {
+      const db = openDb(':memory:')
+      seedFiles(db, [V])
+      db.prepare('UPDATE files SET sub_recheck_at = ?, sub_observe_misses = ? WHERE path = ?')
+        .run(NOW - 1, misses, V)
+      const readdir = () => ['E01.mkv']
+      const fileExists = (p: string) => p === V
+      const daemon = new ScoutDaemonV2(mkDeps(db, { roots: ['/media'], fileExists }))
+      ;(daemon as any).observeSubtitle(V, fileExists, readdir, NOW)
+      expect(recheckAtOf(db, V), `misses=${misses} 的排期`).toBe(NOW + delayMs)
+      expect(missesOf(db, V), `misses=${misses} 的下一计数`).toBe(nextMisses)
+      expect(subStatusOf(db, V)).toBeNull()
+      db.close()
+    }
+  })
+
+  it('#33：阶梯中任意一次看到字幕 → covered、7 天、计数清零', () => {
+    const db = openDb(':memory:')
+    seedFiles(db, [V])
+    db.prepare('UPDATE files SET sub_recheck_at = ?, sub_observe_misses = 2 WHERE path = ?').run(NOW - 1, V)
+    const readdir = () => ['E01.mkv', 'E01.zh-Hans.srt']
+    const fileExists = (p: string) => p === V || p === SUB_AS
+    const daemon = new ScoutDaemonV2(mkDeps(db, { roots: ['/media'], fileExists }))
+    ;(daemon as any).observeSubtitle(V, fileExists, readdir, NOW)
+    expect(subStatusOf(db, V)).toBe('covered')
+    expect(recheckAtOf(db, V)).toBe(NOW + SEVEN_DAYS)
+    expect(missesOf(db, V)).toBe(0)
+    db.close()
+  })
+
+  it('#33：装盘哨兵负观察记 misses=1；正观察（精确路径兜底命中）也要清零计数', () => {
+    const db = openDb(':memory:')
+    seedFiles(db, [V])
+    db.prepare('UPDATE files SET sub_recheck_at = 0 WHERE path = ?').run(V)
+    const readdirNeg = () => ['E01.mkv']
+    const fileExists = (p: string) => p === V
+    const daemon = new ScoutDaemonV2(mkDeps(db, { roots: ['/media'], fileExists }))
+    ;(daemon as any).observeSubtitle(V, fileExists, readdirNeg, NOW, { statFallback: true })
+    expect(recheckAtOf(db, V)).toBe(NOW + FIVE_MIN)
+    expect(missesOf(db, V)).toBe(1)
+
+    // 模拟上一轮遗留的计数，精确路径兜底命中后天数清零
+    db.prepare('UPDATE files SET sub_observe_misses = 3 WHERE path = ?').run(V)
+    const fileExistsHit = (p: string) => p === V || p === SUB_AS
+    const daemon2 = new ScoutDaemonV2(mkDeps(db, { roots: ['/media'], fileExists: fileExistsHit }))
+    ;(daemon2 as any).observeSubtitle(V, fileExistsHit, readdirNeg, NOW, { statFallback: true })
+    expect(subStatusOf(db, V)).toBe('covered')
+    expect(missesOf(db, V)).toBe(0)
     db.close()
   })
 })

@@ -30,7 +30,7 @@ import { coverageValuesFor } from './retarget.js'
 import { existsSync, readdirSync } from 'node:fs'
 // R5：库变更探测改异步（同步版实测 368s 卡死主循环，见 probeRootsChangedAsync）
 import { readdir as readdirAsync } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 // #1：编号重复字幕的清理**复用装盘路径同一个函数**，不新写第二份判据（C30 那类漂移是本仓旧病）。
 import { cleanupNumberedDuplicates, type InstallCleanupNote } from '../files/stagingSandbox.js'
 import { isDirWritable } from '../core/mediaContext.js'
@@ -122,11 +122,18 @@ const TRACE_PRUNE_EVERY_MS = 24 * 60 * 60 * 1000
  *  目录是 115 网盘的 rclone FUSE 挂载（stat 代价放大约 46 倍）。几万文件全量复核就是把"本该
  *  秒级的机械扫描"变成跑一整天，期间删除清理与识别/字幕工作台全被堵在后面。 */
 const SUB_RECHECK_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000
-/** 装盘后立即复核（`sub_recheck_at===0` 哨兵）负观察的短周期重试（issue #22 / D2）：
- *  目录列表延迟/缓存让当场观察看不到刚装盘的 sidecar 时，不再把 `sub_recheck_at` 一次推到
- *  7 天——那会让该行仍留在缺字幕队列，次日 `recheck_after` 到点又被重派重装（item 720 的
- *  一夜重装）。只对哨兵值 0 生效一次：5 分钟后的 B 档再观察，仍负才回 7 天。 */
-const IMMEDIATE_RECHECK_RETRY_MS = 5 * 60 * 1000
+/** 装盘后立即复核（`sub_recheck_at===0` 哨兵）负观察的分段重试阶梯（issue #22 / D2，issue #33 扩成阶梯）：
+ *  目录列表延迟/缓存让当场观察看不到刚装盘的 sidecar 时，不能把 `sub_recheck_at` 一次推到 7 天
+ *  （次日 `recheck_after` 到点会被重派重装，item 720）；只给一次 5 分钟机会也不够——网盘挂载
+ *  实测目录列表延迟可 >5 分钟甚至 >10 分钟（issue #33，Clayface / 蜘蛛侠 2）。于是按阶梯逐步拉长：
+ *  哨兵 0 → 5 分钟（misses=1）→ 30 分钟（2）→ 2 小时（3）→ 1 天（4）→ 7 天（清零）。
+ *  `files.sub_observe_misses` 记连续未命中次数（NULL 视为 0；迁移 v50）。任意一次正观察清零。 */
+const OBSERVE_RETRY_LADDER_MS: readonly number[] = [
+  5 * 60 * 1000,
+  30 * 60 * 1000,
+  2 * 60 * 60 * 1000,
+  24 * 60 * 60 * 1000,
+]
 /** R11：扫描发现磁盘变化后自动踢巡检的最小间隔。
  *
  *  30 → **5 分钟**（2026-12-10，G-9）。原注释说"比它更短会自激（巡检本身改库 →
@@ -1315,6 +1322,13 @@ export class ScoutDaemonV2 {
   private async probeRootsChangedAsync(maxDepth: number): Promise<string[]> {
     const startedAt = Date.now()
     const sig = new Map<string, string>()
+    // #32：本趟**成功读到**的目录 → 名字列表。只用来判断「旧键是否被删」：
+    // 父目录这一趟读到了、而名字列表里已经没有它 ⇒ 真的被删（报一次并清出基线）；
+    // 父目录没读到、或名字还在（只是该目录自身 readdir 失败）⇒ 保留旧基线，不误判删除。
+    const listedDirs = new Map<string, string[]>()
+    // Windows 上根目录字符串（如 `/media`）与 `join()` 拼出的子目录（`\media\Show`）分隔符不一致，
+    // 查父目录时按平台归一化（Linux 上原样，不改变任何 POSIX 路径语义）。
+    const normDir = (p: string): string => (sep === '\\' ? p.replace(/\\/g, '/') : p)
     const injected = this.deps.readdir
     const injectedAsync = this.deps.readdirAsync
     const listNames = async (d: string): Promise<string[]> => {
@@ -1342,6 +1356,7 @@ export class ScoutDaemonV2 {
           inFlight++
           listNames(item.dir)
             .then((names) => {
+              listedDirs.set(normDir(item.dir), names)
               sig.set(`d${maxDepth}:${item.dir}`, names.join('|'))
               if (item.depth <= 0) return
               for (const name of names) {
@@ -1366,7 +1381,6 @@ export class ScoutDaemonV2 {
     const prev = this.rootProbeSig
     const next = prev === null ? new Map<string, string>() : new Map(prev)
     for (const [k, v] of sig) next.set(k, v)
-    this.rootProbeSig = next
     const dur0 = Date.now() - startedAt
 
     // 🔴 基线必须**按深度**分别建（第 48 轮验收逮到：深度 2 的第一次探测落在深度 0 已建过表之后，
@@ -1375,6 +1389,7 @@ export class ScoutDaemonV2 {
     const prefix = `d${maxDepth}:`
     const hadBaseline = prev !== null && [...prev.keys()].some((k) => k.startsWith(prefix))
     if (!hadBaseline) {
+      this.rootProbeSig = next
       // ⚠️ 基线段**也要**报超预算（第 46 轮的洞：它提前 return，所以那次 102 秒没有任何告警）；
       //    但只报超预算，不报"建立基线"——否则每拍一次的浅探测会刷屏。
       if (dur0 > 10_000) {
@@ -1391,8 +1406,26 @@ export class ScoutDaemonV2 {
     //    生产（Linux）上恰好等价，但 Windows 媒体根（`E:\media`）会被切成 `\media\…` —— 一个只在
     //    别的平台上才现形的错。深度前缀的长度是**结构上**确定的，就用它。
     for (const [k, s] of sig) if (prev!.get(k) !== s) changed.push(k.slice(prefix.length))
-    // 本次深度内被删掉的目录也算变化（只比本深度的键，别把另一种深度的键当"被删"）
-    for (const k of prev!.keys()) if (k.startsWith(prefix) && !sig.has(k)) changed.push(k.slice(prefix.length))
+    // #32：本深度里「旧键消失」的目录 = 被删。旧实现只 add 不清（next 从 prev 复制后只 set），
+    // 被删目录永远留在基线里 ⇒ 每一趟都命中「prev 有、sig 没有」→ 每 5 分钟报一次变化、踢空扫
+    // （线上 12-25 删了 3 部片后刷了 270+ 次，每次 0 行入库）。
+    // 判据必须是「父目录本趟成功读到、且名字已不在父目录列表里」：父目录没读到（挂载抖动）或
+    // 名字还在列表里（只是该目录自身 readdir 失败）都不算被删，保留旧基线避免误报。
+    // 被删目录只报这一条，并把它下面的子孙键一并清出基线（否则深档里留孤儿键）。
+    for (const k of [...prev!.keys()]) {
+      if (!k.startsWith(prefix) || sig.has(k)) continue
+      const dir = k.slice(prefix.length)
+      const siblings = listedDirs.get(normDir(dirname(dir)))
+      if (!siblings || siblings.includes(basename(dir))) continue
+      const childPrefix = dir + sep
+      for (const kk of [...next.keys()]) {
+        if (!kk.startsWith(prefix)) continue
+        const kkDir = kk.slice(prefix.length)
+        if (kkDir === dir || kkDir.startsWith(childPrefix)) next.delete(kk)
+      }
+      changed.push(dir)
+    }
+    this.rootProbeSig = next
     if (dur0 > 10_000) {
       this.deps.log(
         `⚠️ 库变更探测用时 ${Math.round(dur0 / 1000)}s（深度 ${maxDepth}，${sig.size} 个目录，预算 10s）` +
@@ -3187,32 +3220,53 @@ export class ScoutDaemonV2 {
         }
       }
       // 无条件写 covered：不论原状态是 NULL 还是停牌态。停牌的解除凭据就是这个（R23）。
-      db.prepare(`UPDATE files SET sub_status = 'covered', sub_recheck_at = ?, updated_at = ?
+      // #33：正观察同时把复核阶梯计数清零（看到字幕 = 阶梯结束）。
+      db.prepare(`UPDATE files SET sub_status = 'covered', sub_recheck_at = ?, sub_observe_misses = 0, updated_at = ?
                   WHERE path = ?`).run(now + SUB_RECHECK_INTERVAL_MS, now, videoPath)
       return
     }
 
     // 没扫到：只把 covered 回退成 NULL，其余状态一列不动（见上方论证）。
-    // #22 / D2：负观察不再无条件推 7 天——`sub_recheck_at === 0` 是装盘（markInstalled）写下的
-    // 立即复核哨兵（线上全库平时 0 行），说明这一行刚装过盘、这次只是第一次确认；目录列表
-    // 延迟/缓存最常见，于是给它 5 分钟后的短周期再观察（B 档），第二次仍负才回落 7 天。
-    // 否则刚装盘的文件立刻失去复核资格，次日 `recheck_after` 到点又被队列重派重装（item 720）。
-    // 一条语句 = 一个原子写（CASE 读的是更新前的行值）：只回退 covered 的守卫原样保留，
-    // sub_recheck_at 无论状态改没改都要推进（否则 B 档会把停牌态退化成全量扫描）。
-    let wasInstallSentinel = false
+    // #22 / D2 / #33：负观察的排期——`sub_recheck_at === 0` 是装盘（markInstalled）写下的立即
+    // 复核哨兵（线上全库平时 0 行），说明这一行刚装过盘、这次只是第一次确认。目录列表延迟/缓存
+    // 可能 >5 分钟甚至 >10 分钟（rclone FUSE），只给一次 5 分钟机会不够：第二次仍负就落 7 天，
+    // 界面一直显示缺字幕、次日队列还会重搜（issue #33）。按阶梯排：
+    //   哨兵 0 → 5 分钟（misses=1）→ 30 分钟（2）→ 2 小时（3）→ 1 天（4）→ 7 天（清零）。
+    // 非哨兵且 misses 为空/0 的普通行保持 7 天（行为不变）。任意一次正观察（见上）清零。
+    // 一条语句 = 一个原子写：只回退 covered 的守卫原样保留，sub_recheck_at 无论状态改没改都要
+    // 推进（否则 B 档会把停牌态退化成全量扫描）。
+    let prevSentinel = false
+    let prevMisses = 0
     try {
-      const row = db.prepare('SELECT sub_recheck_at FROM files WHERE path = ?').get(videoPath) as
-        { sub_recheck_at: number | null } | undefined
-      wasInstallSentinel = row?.sub_recheck_at === 0
+      const row = db.prepare('SELECT sub_recheck_at, sub_observe_misses FROM files WHERE path = ?')
+        .get(videoPath) as { sub_recheck_at: number | null; sub_observe_misses: number | null } | undefined
+      prevSentinel = row?.sub_recheck_at === 0
+      prevMisses = row?.sub_observe_misses ?? 0
     } catch { /* 查不到就按普通行处置 */ }
+
+    let nextAt = now + SUB_RECHECK_INTERVAL_MS
+    let nextMisses = 0
+    let retryDelayMs: number | null = null
+    if (prevSentinel) {
+      retryDelayMs = OBSERVE_RETRY_LADDER_MS[0]
+      nextMisses = 1
+    } else if (prevMisses >= 1 && prevMisses < OBSERVE_RETRY_LADDER_MS.length) {
+      retryDelayMs = OBSERVE_RETRY_LADDER_MS[prevMisses]
+      nextMisses = prevMisses + 1
+    }
+    if (retryDelayMs !== null) nextAt = now + retryDelayMs
+
     db.prepare(`UPDATE files
                    SET sub_status = CASE WHEN sub_status = 'covered' THEN NULL ELSE sub_status END,
-                       sub_recheck_at = CASE WHEN sub_recheck_at = 0 THEN ? ELSE ? END,
+                       sub_recheck_at = ?,
+                       sub_observe_misses = ?,
                        updated_at = CASE WHEN sub_status = 'covered' THEN ? ELSE updated_at END
                  WHERE path = ?`)
-      .run(now + IMMEDIATE_RECHECK_RETRY_MS, now + SUB_RECHECK_INTERVAL_MS, now, videoPath)
-    if (wasInstallSentinel) {
-      this.deps.log(`scan: 装盘后复核未命中目标语言字幕，${IMMEDIATE_RECHECK_RETRY_MS / 60000} 分钟后重试: ${videoPath}`)
+      .run(nextAt, nextMisses, now, videoPath)
+    if (retryDelayMs !== null) {
+      this.deps.log(
+        `scan: 装盘后复核未命中目标语言字幕，${Math.round(retryDelayMs / 60000)} 分钟后重试: ${videoPath}`,
+      )
     }
   }
 
