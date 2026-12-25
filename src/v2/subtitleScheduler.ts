@@ -812,7 +812,8 @@ export async function runSubtitleWorkDir(
   // （单元测试用真实时钟）。0 在任何时钟源下都已过期，非 NULL，且**天然自清除**——
   // 下一轮 observeSubtitle 观察完就把它推回 now+7 天，不会粘成"每轮都进 B 档"。
   const IMMEDIATE_RECHECK = 0
-  const markInstalled = db.prepare('UPDATE files SET sub_retry_streak = 0, recheck_after = ?, sub_recheck_at = ?, updated_at = ? WHERE path = ?')
+  // #33：新装盘 = 复核阶梯从头开始（sub_observe_misses 清 0；列见 db.ts v50）。
+  const markInstalled = db.prepare('UPDATE files SET sub_retry_streak = 0, recheck_after = ?, sub_recheck_at = ?, sub_observe_misses = 0, updated_at = ? WHERE path = ?')
 
   // runs 记账的标签累计（与下面的库回写在同一循环里攒，不从 report 二次推导——
   // 记的必须是真的入账了的那部分，resolvePath 反解不出的条目不进 runs 冒充）

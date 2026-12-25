@@ -1706,6 +1706,27 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
       db.exec('ALTER TABLE subtitle_verify ADD COLUMN auto_correct_attempted_at INTEGER')
     }
   },
+  // v50（#33 装盘后复核阶梯，2026-12-26）：files 加 sub_observe_misses。
+  //
+  // 作用：装盘后复核连续未命中目标语言字幕的次数（NULL 视为 0）。v0.2.5 的短周期只给一次
+  // 5 分钟机会，第二次负观察就落 7 天；网盘挂载目录列表延迟实测可能 >5 分钟甚至 >10 分钟，
+  // 于是字幕明明在盘上却一直显示缺字幕、次日队列还要再搜一遍。改为阶梯重试：
+  // 哨兵 0 → 5 分钟（misses=1）→ 30 分钟（2）→ 2 小时（3）→ 1 天（4）→ 7 天（清零）。
+  // 正观察（看到字幕）与装盘回写（markInstalled）都清 0。普通行 NULL/0 行为完全不变。
+  //
+  // 纯条件式 ADD COLUMN（不建新表、不触发 12 步重建；同 v45/v46/v48/v49 口径）。
+  (db) => {
+    const exists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'")
+      .get()
+    if (!exists) return // 早期残缺库形状（如只有 meta 表）不许被这条迁移炸掉
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>).map((c) => c.name),
+    )
+    if (!columns.has('sub_observe_misses')) {
+      db.exec('ALTER TABLE files ADD COLUMN sub_observe_misses INTEGER')
+    }
+  },
 ]
 
 /** pre-fold（v9 折叠之前，Jellyfin 时代）老库的结构指纹：series.poster_tag 列存在。
