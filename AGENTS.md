@@ -12,7 +12,7 @@ user explicitly asks for it.
 - **If the user asks you to deploy, configure, or troubleshoot a Subtitle Scout
   instance**, read and follow `skills/subtitle-scout-wizard/SKILL.md` — it covers the
   full deployment/configuration/debugging workflow and the container's HTTP API.
-- For a product overview and quick start, see `README.md`.
+- For a plain-language product overview and quick start, see `README.md` (one page). The full manual (English + Chinese, all settings, FAQ) is `docs/manual.md`.
 - For working on the codebase itself, see `CONTRIBUTING.md` (workflow, tests, commit style).
 
 ## Non-negotiables
@@ -23,7 +23,7 @@ user explicitly asks for it.
 - Before merging any code change, run both sides of CI and make them green:
   `npx tsc --noEmit`, `npx vitest run`, and in `web/`: `npx tsc --noEmit`, `npx vitest run`
   (Linux CI is the source of truth; some Windows-local path tests fail by design).
-- Keep the bilingual docs in sync (README English + Chinese sections; `docs/GET_CREDENTIALS*.md`).
+- Keep the bilingual docs in sync (`docs/manual.md` English + Chinese sections; `docs/GET_CREDENTIALS*.md`). The root `README.md` is a plain-language one-pager, not a bilingual mirror.
 - Comments in this repo explain *why* (decision records, incidents, traps) — preserve or
   update them; never leave a comment that contradicts the code.
 - Issue → branch → PR (`Closes #N`) → green CI → merge. Do not push to `main` directly.

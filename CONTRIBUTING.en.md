@@ -51,9 +51,10 @@ Run whichever side you touched; CI on Linux is the source of truth. On Windows a
 
 ## Documentation
 
-- New user-facing behavior: update both the English and Chinese sections of `README.md`.
+- Root `README.md` is a one-page plain-language overview (for end users): update it when user-visible behavior or limits change.
+- The full manual `docs/manual.md` (the original README, English + Chinese): keep both language sections in sync for install steps, env vars and FAQ changes.
 - Credential flow changes: update both `docs/GET_CREDENTIALS.md` and `docs/GET_CREDENTIALS.en.md`.
-- New settings: add them to the README env table and `.env.example`.
+- New settings: add them to the env table in `docs/manual.md` and to `.env.example`.
 
 ## License
 
