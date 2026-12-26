@@ -110,6 +110,12 @@ export const MAINTENANCE_TICK_MS = 5 * 60 * 1000
  *  折中；退避只存进程内存，进程重启即重试（重启是运维的显式动作，不该被上一次的失败罚站）。 */
 export const INSPECT_FAILURE_BACKOFF_MS = 30 * 60 * 1000
 
+/** #43 / C4：到点字幕补漏（退避到期 / 停牌复查到期）由主循环每拍自动检查并拉起的最小间隔。
+ *  为什么需要它：某行万一因 bug 失败而没有写回 `recheck_after`，没有冷却就会每 5 分钟一拍
+ *  重跑同一作品、反复烧付费 LLM（热循环）。30 分钟与巡检失败退避同量级：到点最长等 ≈ 一拍
+ *  (5min) + 冷却，相比原来最长 12 小时的「等下一轮巡检」已经闭环。 */
+export const SUBTITLE_BACKFILL_MIN_INTERVAL_MS = 30 * 60 * 1000
+
 /** trace 快照修剪的时间门（照旧 daemon 的 `last_trace_prune_at` meta 手法，一天一次足矣）。 */
 const TRACE_PRUNE_EVERY_MS = 24 * 60 * 60 * 1000
 
@@ -260,6 +266,9 @@ export interface DaemonV2Deps {
    *  维护"就完事——必须能在一个 run() 内驱动出**多拍**，才能证明 gcStaging 只在 boot 跑一次
    *  而 dbMaintenance 每拍都跑（前者若漏进维护循环，就会周期性 rm 掉正在跑的工作台）。 */
   maintenanceTickMs?: number
+
+  /** #43 / C4：两次自动字幕补漏之间的最小间隔（测试注入）。默认 SUBTITLE_BACKFILL_MIN_INTERVAL_MS(30min)。 */
+  subtitleBackfillMinIntervalMs?: number
 
   /** 翻译车道空闲节拍（测试注入）。默认 TRANSLATE_TICK_MS(5min)——见该常量的论证。 */
   translateTickMs?: number
@@ -603,6 +612,8 @@ export class ScoutDaemonV2 {
    *  runInspection 串行，零并发窗口，且不需要引入第二把锁（旧世界的 ingestLock 就是那把
    *  锁，它连同 ingest 一起退役了——不再重建一个）。 */
   private scanRequested = false
+  /** #43：上一次自动字幕补漏触发时刻（冷却用；null = 本进程还没触发过）。 */
+  private lastSubtitleBackfillAt: number | null = null
 
   /** 带外完整巡检请求标志（`requestInspect()` 置位，run() 主循环取件后清位）。
    *  与 scanRequested 同型：HTTP 线程只置位，主循环串行取件，避免两个 runInspection 并发。 */
@@ -1260,10 +1271,60 @@ export class ScoutDaemonV2 {
         continue
       }
 
+      // #43 / C4：到点字幕补漏自动拉起（退避到期 / 停牌复查到期）。放在扫描与按需取件之后：
+      // 人工点名优先；主循环单线程串行，不与 runInspection 或按需取件并发。只消费「到点」的
+      // 字幕队列（自然取件口径自动滤掉未到点的退避行），不跑整轮扫描/识别。
+      if (!this.stopping) {
+        try {
+          await this.maybeRunDueSubtitleBackfill()
+        } catch (e) {
+          this.deps.log(`warn: 字幕补漏检查失败（隔离，下拍重试）: ${String(e)}`)
+        }
+      }
+
       // "歇着"：每 5min 一拍——既是时间闸的轮询（不是轮询工作台），也是维护循环的节拍。
       // 可被 requestScan() 提前唤醒（wakeIdle），否则带外请求要等满一拍才被取件。
       await this.idleSleep(this.deps.maintenanceTickMs ?? MAINTENANCE_TICK_MS, signal)
     }
+  }
+
+  /** #43 / C4：到点字幕补漏的自动触发（每拍检查，限流 30 分钟）。
+   *
+   *  之前缺字幕 / 失败退避（`recheck_after` 到点）的条目只在 12h 一轮的完整巡检里被取件，
+   *  平时维护拍只看目录变更踢扫描 → 到点后最长等近 12 小时；VisionQuest 7 集就是这样被
+   *  「巡检早到 8 分钟」跳过，最后靠手工按需接口逐集触发（人工依赖）。
+   *
+   *  这里复用既有字幕阶段（`reviewParkedOnce` + `listSubtitleQueue` + `runSubtitleQueue`），
+   *  不新造第二条流水线：停牌行先放回，再按自然取件口径（自动滤退避）取到点队列。
+   *  冷却 `subtitleBackfillMinIntervalMs` 防热循环（万一某行失败没写回退避）。 */
+  private async maybeRunDueSubtitleBackfill(): Promise<boolean> {
+    if (this.stopping) return false
+    const permitted = this.deps.workPermitted?.() ?? true
+    if (!permitted) return false
+    const now = this.deps.now?.() ?? Date.now()
+    const minInterval = this.deps.subtitleBackfillMinIntervalMs ?? SUBTITLE_BACKFILL_MIN_INTERVAL_MS
+    if (this.lastSubtitleBackfillAt !== null && now - this.lastSubtitleBackfillAt < minInterval) return false
+
+    // 到点的停牌行（unsolvable / handoff_translate）先放回队列；失败隔离（与巡检 2.6 同口径）。
+    try {
+      this.reviewParkedOnce()
+    } catch (e) {
+      this.deps.log(`warn: 停牌复查闸失败（字幕补漏前，隔离）: ${String(e)}`)
+    }
+
+    const queue = listSubtitleQueue(this.deps.db, this.writableRoots(), now, {})
+    if (queue.length === 0) return false
+    this.lastSubtitleBackfillAt = now
+    const fileCount = queue.reduce((n, item) => n + item.files.length, 0)
+    this.deps.log(`字幕补漏: ${queue.length} 个作品 / ${fileCount} 个到点文件 → 自动开始`)
+    this.emit({ type: 'activity', message: `自动补漏：${fileCount} 个到点字幕`, data: { subtitleBackfill: 'start' } })
+    try {
+      await this.runSubtitleQueue(queue)
+    } catch (e) {
+      // 隔离：补漏失败只记日志，绝不掀翻主循环；冷却到点后下拍自然重试。
+      this.deps.log(`warn: 字幕补漏失败（隔离，下个周期自动重试）: ${String(e)}`)
+    }
+    return true
   }
 
   /** 可被 `requestScan()` 提前唤醒的 idle sleep。

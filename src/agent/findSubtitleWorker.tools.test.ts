@@ -1162,6 +1162,79 @@ describe('install_subtitle · #22 同语言幂等门与时长覆盖度事实', (
     expect(out2.warnings).toBeUndefined()
     expect(existsSync(out2.path!)).toBe(true)
   })
+
+  it('#42: 首次装盘返回成功但文件不可见 → 用保留字节重试成功', async () => {
+    const videoDir = videoDirOf()
+    const stagedPath = mkStage('staged42a.srt', SRT_MIN)
+    let calls = 0
+    const tool_ = makeInstallSubtitleTool({
+      stagedFiles: new Map([['h22', stagedPath]]),
+      targets: [{ videoFilename: 'Show.S01E01.mkv', outDir: videoDir, durationSec: null }],
+      mediaRoot: join(sandboxDir, 'media'),
+      probeEmbeddedEnd: async () => ({ available: false, lastCueSec: null }),
+      confirmInstall: async (p) => existsSync(p),
+      installFile: async (src, dst) => {
+        calls++
+        if (calls === 1) return { path: dst } // 模拟：rename 返回成功但文件实际没落盘（rclone MOVE 失败）
+        writeFileSync(dst, readFileSync(src))
+        return { path: dst }
+      },
+    })
+    const out = await call(tool_)
+    expect(out.error).toBeUndefined()
+    expect(out.path).toBe(join(videoDir, 'Show.S01E01.zh-Hans.srt'))
+    expect(calls).toBe(2)
+    expect(existsSync(out.path!)).toBe(true)
+    expect(existsSync(stagedPath + '.retry')).toBe(false)
+  })
+
+  it('#42: 两次都不可见 → 返回 error、不写指纹表、目录无文件', async () => {
+    const videoDir = videoDirOf()
+    const stagedPath = mkStage('staged42b.srt', SRT_MIN)
+    let calls = 0
+    const fingerprints = new Map<string, string>()
+    const tool_ = makeInstallSubtitleTool({
+      stagedFiles: new Map([['h22', stagedPath]]),
+      targets: [{ videoFilename: 'Show.S01E01.mkv', outDir: videoDir, durationSec: null }],
+      mediaRoot: join(sandboxDir, 'media'),
+      installedFingerprints: fingerprints,
+      probeEmbeddedEnd: async () => ({ available: false, lastCueSec: null }),
+      confirmInstall: async () => false,
+      installFile: async (_src, dst) => {
+        calls++
+        return { path: dst } // 两次都「成功」返回，但目标路径始终不可见
+      },
+    })
+    const out = await call(tool_)
+    expect(out.error).toMatch(/not visible/)
+    expect(out.error).toContain('after 2 attempts')
+    expect(out.path).toBeUndefined()
+    expect(calls).toBe(2)
+    expect(existsSync(join(videoDir, 'Show.S01E01.zh-Hans.srt'))).toBe(false)
+    expect(fingerprints.size).toBe(0)
+  })
+
+  it('#42: 首次确认可见 → 只装一次，不重试', async () => {
+    const videoDir = videoDirOf()
+    const stagedPath = mkStage('staged42c.srt', SRT_MIN)
+    let calls = 0
+    const tool_ = makeInstallSubtitleTool({
+      stagedFiles: new Map([['h22', stagedPath]]),
+      targets: [{ videoFilename: 'Show.S01E01.mkv', outDir: videoDir, durationSec: null }],
+      mediaRoot: join(sandboxDir, 'media'),
+      probeEmbeddedEnd: async () => ({ available: false, lastCueSec: null }),
+      confirmInstall: async (p) => existsSync(p),
+      installFile: async (src, dst) => {
+        calls++
+        writeFileSync(dst, readFileSync(src))
+        return { path: dst }
+      },
+    })
+    const out = await call(tool_)
+    expect(out.error).toBeUndefined()
+    expect(calls).toBe(1)
+    expect(existsSync(out.path!)).toBe(true)
+  })
 })
 
 // Task 5 (R-5): install_subtitle used to be single-target too (deps.outDir/deps.videoFilename fixed
