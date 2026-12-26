@@ -660,13 +660,24 @@ describe('#6 · 电影文件名年份冲突门（fileYears）', () => {
     if (!r.ok) expect(r.reason).toContain('2008')
   })
 
-  it('文件名年份与候选相差 ≤2 年（跨年上映容差）→ 不拦，走后续结构证据', () => {
+  it('文件名年份与候选相差 ≤1 年（跨年上映容差）→ 不拦，走后续结构证据', () => {
     const r = verifyEvidence(
       punisher2004,
       { dirName: '惩罚者 The Punisher', fileCount: 1, seasons: [], hasSeasonDirs: false, fileYears: [2005] },
       '惩罚者 The Punisher', ['惩罚者'],
     )
     expect(r.ok).toBe(true) // movie + 无季目录 + 1 文件 → 结构证据过
+  })
+
+  it('#45：相差 2 年（Spider-Man 2 2004 对 2002 版）→ 拒（容差 2→1）', () => {
+    const spider2002 = { id: 'tmdb:557', title: 'Spider-Man', originalTitle: 'Spider-Man', year: 2002, mediaType: 'movie' as const }
+    const r = verifyEvidence(
+      spider2002,
+      { dirName: 'Spider-Man 合集', fileCount: 1, seasons: [], hasSeasonDirs: false, fileYears: [2004], fileTitles: ['Spider-Man 2'] },
+      'Spider-Man 合集', ['蜘蛛侠'],
+    )
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.reason).toContain('year mismatch')
   })
 
   it('文件名多个年份（1917.2019）：只要有一个与候选相符就通过', () => {

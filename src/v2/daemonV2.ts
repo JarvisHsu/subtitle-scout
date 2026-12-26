@@ -14,7 +14,7 @@ import { walkVideoFilesAsync } from '../daemon/selfScan.js'
 import { statSync } from 'node:fs'
 import { toMediaFileRow, isScannable, PARSER_VERSION } from './scanner.js'
 import type { ScoutDb } from './db.js'
-import { listIdentifyQueue, runIdentifyWorkDir, type IdentifySchedulerDeps } from './identifyScheduler.js'
+import { listIdentifyQueue, runIdentifyWorkDir, reverifyBoundMovieYears, type IdentifySchedulerDeps } from './identifyScheduler.js'
 import { listSubtitleQueue, runSubtitleWorkDir, subtitleJobId, planSubtitleFetch, pullRecheckForFetch, type SubtitleQueueItem, type SubtitleFetchPlan, type SubtitleFetchReceipt, type SubtitleFetchTarget } from './subtitleScheduler.js'
 import { targetKey, targetLabel, itemIdToKey } from './subtitleTargets.js'
 // REQ-1a（2026-09-23）：逐文件"正在做什么"的纯派生（实时桥接与事后回看共用同一份）。
@@ -1057,6 +1057,17 @@ export class ScoutDaemonV2 {
       this.deps.log(`warn: boot zh 简介回填失败（隔离，不阻塞巡检，下次启动重试）: ${String(e)}`)
     }
 
+    // #45 / C2：已绑定电影行的年份复核（新 gate 版本 v3 触发一次）：不符的自动解绑并踢一轮巡检重认。
+    try {
+      const rv = reverifyBoundMovieYears(this.deps.db, this.deps.now?.() ?? Date.now(), (m) => this.deps.log(m))
+      if (rv.unbound > 0) {
+        this.deps.log(`绑定复核解绑 ${rv.unbound} 条电影 → 排队一轮巡检自动重认`)
+        this.inspectRequested = true
+      }
+    } catch (e) {
+      this.deps.log(`warn: 绑定复核失败（隔离，下轮巡检重试）: ${String(e)}`)
+    }
+
     // boot judge：embedded_langs 已在、needs 仍 NULL 的行不必等阶段 1 扫盘。
     // 巡检把 judgeOnce 放在 scan+identify 之后；软路由上扫盘要数小时，详情会一直显示「还没判定」。
     // 纯函数、不碰磁盘。独立 try/catch：挂了只是晚一轮，不许掀翻主循环。
@@ -1585,6 +1596,13 @@ export class ScoutDaemonV2 {
     //     session 一直烧到进程被杀。识别侧退避写在 next_retry_at（identifyScheduler），
     //     字幕侧写在 recheck_after（D6）；冻结是这两条之外的**第二道防线**——一道防线的意思
     //     就是"哪天谁漏写一次就出事"。
+    // #45 / C2：阶段 2 前先做一次已绑定电影的年份复核（gate v3）；解绑的行本轮就被
+    // listIdentifyQueue 重新选中，由识别工作台（电影机械快速路/LLM）自动重认。
+    try {
+      reverifyBoundMovieYears(this.deps.db, this.deps.now?.() ?? Date.now(), (m) => this.deps.log(m))
+    } catch (e) {
+      this.deps.log(`warn: 绑定复核失败（隔离，本轮继续）: ${String(e)}`)
+    }
     const identifyQueue = listIdentifyQueue(this.deps.db, this.deps.now?.() ?? Date.now())
     let identifyRounds = 0
     for (const item of identifyQueue) {

@@ -5301,7 +5301,9 @@ function countingDb(db: ReturnType<typeof openDb>, re: RegExp) {
 }
 
 const SUBTITLE_QUEUE_SQL = /needs_subtitle = 1/
-const IDENTIFY_QUEUE_SQL = /work_id IS NULL/
+// #45：匹配 listIdentifyQueue 的快照查询本体（`FROM files ... WHERE work_id IS NULL`），
+// 避免把识别工作台里「按 work_dir 查未绑定文件」的其它合法查询（含 work_id IS NULL）也计进来。
+const IDENTIFY_QUEUE_SQL = /FROM files\s+WHERE work_id IS NULL/
 
 describe('ScoutDaemonV2 阶段 3 · R4 冻结快照（C23：至今未实现）', () => {
   const A = '/media/ShowA/E01.mkv'

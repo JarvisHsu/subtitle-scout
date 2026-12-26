@@ -74,8 +74,13 @@ export function searchCandidates(dirName: string): string[] {
  *  - v2（2026-12-20，#6）：两处证据门修订——① 全语言别名进标题候选（`altTitles`，
  *    修 `Shanghai Beach` → `The Bund` 这类被 `title mismatch` 拒掉的合法识别）；
  *    ② 电影的文件名年份冲突门（`fileYears`，修 `Punisher.War.Zone.2008` 被错绑到
- *    The Punisher 2004）。旧行里被旧门误判成 `tmdb-404` 的，靠这次版本递增重新入队。 */
-export const IDENTIFY_GATE_VERSION = 2
+ *    The Punisher 2004）。旧行里被旧门误判成 `tmdb-404` 的，靠这次版本递增重新入队。
+ *  - v3（2026-12-26，#45）：① 电影文件名年份容差 2→1（同年/跨 1 年容差；Spider-Man 2 (2004)
+ *    不能再被 2002 版以「差 2 年」放行）；② 已绑定的电影行按文件名年份重新核验（旧绑定不再
+ *    免检）：不符则解绑回队列重认；③ 只按文件名年份明确的多电影目录/单片走机械 TMDB 搜索
+ *    + 证据门逐文件绑定（合集按文件各自认，不整目录共用一个 work_id）。
+ */
+export const IDENTIFY_GATE_VERSION = 3
 
 export interface TmdbEvidence {
   id: string
@@ -224,14 +229,14 @@ export function verifyEvidence(
   // 而**文件名里的 2008** 是白纸黑字的独立结构证据，原门只从目录名取年份（`yearFromDir`），
   // 从不看文件名里的年份，于是这条冲突完全没被拦住。
   //
-  // 判据：文件名年份集合非空，且没有任何一个与候选年份相距 ≤2 年 → 拒。
-  // 为什么容差 2：与 `yearFolderTypoOk`（目录年 vs TMDB 年差 1–2 视为文件夹笔误）同一口径，
-  // 跨年上映/电影节年份差 1 年很常见。为什么只用于 movie：见 DirFacts.fileYears 的论证
-  // （TV 单集文件名上是播出年，不是剧集首播年）。
+  // 判据：文件名年份集合非空，且没有任何一个与候选年份相距 ≤1 年 → 拒。
+  // #45：容差从 2 收到 1——文件名年份是白纸黑字的发行年（跨年上映/电影节差 1 年仍容），
+  // 2 年容差会让《Spider-Man 2》(2004) 被同名的 2002 版以「差 2 年」放行（合集错绑实案）。
+  // 为什么只用于 movie：见 DirFacts.fileYears 的论证（TV 单集文件名上是播出年，不是剧集首播年）。
   // 缺席（旧调用点/无年份文件名）→ 不启用该门，行为与之前逐字一致。
   const fileYears = dirFacts.fileYears ?? []
   if (candidate.mediaType === 'movie' && candidate.year !== null && fileYears.length > 0) {
-    if (!fileYears.some((y) => Math.abs(y - candidate.year!) <= 2)) {
+    if (!fileYears.some((y) => Math.abs(y - candidate.year!) <= 1)) {
       return {
         ok: false,
         reason: `year mismatch: candidate=${candidate.year} vs filename year(s)=${fileYears.join('/')}`,
@@ -440,6 +445,27 @@ export function yearFromDir(dirName: string): number | null {
  * - 前后不能紧贴数字（防 5 位以上的数字被截出假年份）；
  * - 后一个字符不能是 `x`/`X`/`×`（`1920x1080` 是分辨率不是年份）。
  */
+/** #45：从电影文件名里机械抽「片名 + 发行年」——机械认片/合集逐文件绑定用。
+ *  比 `parseFilename` 更适合电影：后者会把 `Spider-Man.2.2004…` 里的 `.2.` 当成剧集绝对集号
+ *  （isTv=true）或把年份并进标题（Spider-Man 2002 UHD）。这里只按分隔符切 token，遇到第一个
+ *  4 位年份或常见发行质量词就截断，标题取前面 tokens；年份取文件名里最后一个 4 位年份
+ *  （片名本身含年份如 `1917.2019` → 2019）。明显不是这种命名时返回 title=null 交由 LLM。 */
+export function movieTitleFromFilename(filename: string): { title: string | null; year: number | null } {
+  const base = filename.replace(/\.[^.]+$/, '')
+  const tokens = base.split(/[.\s_]+/).filter(Boolean)
+  const QUALITY = /^(2160p|1080p|720p|480p|4k|uhd|bluray|blu-ray|web-dl|webrip|web|hdtv|remux|hdr|hdr10|dv|dolby|atmos|dts|dts-hd|truehd|x264|x265|h264|h265|hevc|avc|10bit|8bit)$/i
+  let cut = tokens.length
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!
+    if (i > 0 && (/^(19|20)\d{2}$/.test(t) || QUALITY.test(t))) { cut = i; break }
+  }
+  let title = tokens.slice(0, cut).join(' ').trim()
+  title = title.replace(/^[\[(【].*?[\])】]\s*/, '').trim()
+  const years = yearsFromFilename(filename)
+  const year = years.length > 0 ? years[years.length - 1]! : null
+  return { title: title.length > 0 ? title : null, year }
+}
+
 export function yearsFromFilename(filename: string): number[] {
   const out = new Set<number>()
   const re = /(?:^|[^0-9])((?:19|20)\d{2})(?=$|[^0-9xX×])/g
