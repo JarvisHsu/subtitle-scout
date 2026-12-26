@@ -4,9 +4,11 @@ import { probeEmbeddedLastCueSec, lastSrtCueEndSec } from './embeddedReference.j
 
 type ExecCb = (err: Error | null, stdout: string, stderr?: string) => void
 
-function mkExec(handler: (bin: string, args: string[]) => { out?: string; err?: Error }): typeof nodeExecFile {
-  const fn = (bin: string, args: string[], _opts: unknown, cb: ExecCb): unknown => {
-    const r = handler(bin, args)
+function mkExec(
+  handler: (bin: string, args: string[], opts?: { timeout?: number }) => { out?: string; err?: Error },
+): typeof nodeExecFile {
+  const fn = (bin: string, args: string[], opts: unknown, cb: ExecCb): unknown => {
+    const r = handler(bin, args, opts as { timeout?: number } | undefined)
     if (r.err) cb(r.err, '', '')
     else cb(null, r.out ?? '', '')
     return {}
@@ -153,5 +155,40 @@ describe('probeEmbeddedLastCueSec（#35 内嵌字幕参照 · 只用对白轨）
       return { out: 'garbage' }
     })
     expect(await probeEmbeddedLastCueSec('/v.mkv', 100, { execFileImpl: exec })).toEqual({ available: false, lastCueSec: null })
+  })
+
+  it('默认单轨超时 90 秒（冷读 34~44 秒不判超时）；自定义 timeoutMs 透传', async () => {
+    const seen: Array<number | undefined> = []
+    const exec = mkExec((_bin, args, opts) => {
+      if (args.includes('-show_streams')) return { out: PROBE_OK([{ codec_name: 'subrip', tags: { language: 'eng' } }]) }
+      seen.push(opts?.timeout)
+      return { out: SRT_2907 }
+    })
+    await probeEmbeddedLastCueSec('/v.mkv', 2847.9, { execFileImpl: exec })
+    await probeEmbeddedLastCueSec('/v.mkv', 2847.9, { execFileImpl: exec, timeoutMs: 1234 })
+    expect(seen).toEqual([90_000, 1234])
+  })
+
+  it('多条对白轨默认只探前 3 条（不因轨数无限放大等待）', async () => {
+    const maps: string[] = []
+    const exec = mkExec((_bin, args) => {
+      if (args.includes('-show_streams')) {
+        return {
+          out: PROBE_OK([
+            { codec_name: 'subrip', tags: { language: 'eng' } },
+            { codec_name: 'subrip', tags: { language: 'jpn' } },
+            { codec_name: 'subrip', tags: { language: 'kor' } },
+            { codec_name: 'subrip', tags: { language: 'chi' } },
+          ]),
+        }
+      }
+      const map = args[args.indexOf('-map') + 1]
+      maps.push(map)
+      if (map === '0:s:0') return { out: SRT_2907 }
+      return { out: '1\n00:49:00,000 --> 00:49:02,500\nLyric\n' }
+    })
+    const r = await probeEmbeddedLastCueSec('/v.mkv', 2847.9, { execFileImpl: exec })
+    expect(r).toEqual({ available: true, lastCueSec: 2907.9 })
+    expect(maps).toEqual(['0:s:0', '0:s:1', '0:s:2'])
   })
 })

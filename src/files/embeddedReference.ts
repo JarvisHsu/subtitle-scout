@@ -28,11 +28,11 @@ export interface EmbeddedLastCueResult {
 export interface EmbeddedRefOpts {
   ffmpegPath?: string
   ffprobePath?: string
-  /** 每条轨的 ffmpeg 超时（毫秒），默认 12000。 */
+  /** 每条轨的 ffmpeg 超时（毫秒），默认 90000（#35：115 网盘挂载冷读实测 34~44 秒，热缓存 2.9 秒）。 */
   timeoutMs?: number
   execFileImpl?: typeof nodeExecFile
   importFfprobeStatic?: () => Promise<unknown>
-  /** 最多探测前几条文本轨（按 ffprobe 顺序），默认 6。 */
+  /** 最多探测前几条对白轨（按 ffprobe 顺序），默认 3（正常只有 1 条，上限只防多轨片源拖太久）。 */
   maxTracks?: number
 }
 
@@ -100,8 +100,8 @@ export async function probeEmbeddedLastCueSec(
   // 同 extractEmbeddedSub.ts 的二进制解析：空白视为未给，回落 PATH 上的 ffmpeg。
   const bin = opts?.ffmpegPath?.trim() || process.env.FFMPEG_PATH?.trim() || 'ffmpeg'
   const impl = opts?.execFileImpl ?? nodeExecFile
-  const timeout = opts?.timeoutMs ?? 12_000
-  const maxTracks = opts?.maxTracks ?? 6
+  const timeout = opts?.timeoutMs ?? 90_000
+  const maxTracks = opts?.maxTracks ?? 3
 
   let minRef: number | null = null
   let probed = 0
