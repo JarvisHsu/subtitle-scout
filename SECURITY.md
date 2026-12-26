@@ -4,7 +4,7 @@
 
 ## Reporting a vulnerability
 
-Do not open a public issue for a credential leak, authentication bypass, arbitrary file write, path traversal, or data-loss bug. Contact the maintainers privately through the security contact configured for the repository, or use a private security advisory when GitHub provides one.
+Do not open a public issue for a credential leak, authentication bypass, arbitrary file write, path traversal, or data-loss bug. Report it privately through GitHub's **Private vulnerability reporting** (enabled for this repository): open the repository **Security** tab → **Report a vulnerability**, or go directly to <https://github.com/JarvisHsu/subtitle-scout/security/advisories/new>.
 
 Include:
 
