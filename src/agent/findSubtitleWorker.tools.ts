@@ -2,7 +2,7 @@ import { tool } from 'ai'
 import { z } from 'zod'
 import { join, basename, extname, dirname, resolve } from 'node:path'
 import { readFile } from 'node:fs/promises'
-import { readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { readFileSync, readdirSync, realpathSync, writeFileSync, statSync, existsSync, unlinkSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { runResolve, type FetchAdapter } from '../adapters/fetchLib.js'
 import { downloadDirect } from '../adapters/download/direct.js'
@@ -11,7 +11,7 @@ import { inspectSubtitle, subtitleDialogueFingerprint } from '../files/subtitleI
 import { probeEmbeddedLastCueSec, type EmbeddedLastCueResult } from '../files/embeddedReference.js'
 import { languageForTag, listSidecarLanguages, listTargetSidecarNames } from '../files/sidecar.js'
 import { decodeToUtf8 } from '../files/subtitleEncoding.js'
-import { install } from '../files/stagingSandbox.js'
+import { install, type InstallResult, type InstallConflict } from '../files/stagingSandbox.js'
 import { isUnderRoots } from '../core/mediaContext.js'
 import { formatEpisodeCode, matchesEpisodeCode } from '../core/episode.js'
 import { parseCandidateKey } from '../core/schemas.js'
@@ -369,6 +369,23 @@ export function makeDownloadCandidateTool(deps: DownloadCandidateDeps) {
   })
 }
 
+/** #42 / C6：装盘后落盘确认的默认等待点（毫秒）。rclone/AList 上 VFS rename 会先返回成功，
+ *  远端 MOVE 失败后缓存被清、文件消失；延迟后精确 stat（size>0）能抓住这类快速失败。 */
+const INSTALL_CONFIRM_DELAYS_MS: readonly number[] = [400, 1200]
+/** #42：装盘尝试次数上限（首次 + 1 次用保留字节重写重试）。 */
+const INSTALL_MAX_ATTEMPTS = 2
+
+/** 默认确认器：等待后精确 stat 目标文件（存在且字节数 > 0）。 */
+async function confirmInstallVisible(path: string): Promise<boolean> {
+  for (const delay of INSTALL_CONFIRM_DELAYS_MS) {
+    await new Promise<void>((resolve) => setTimeout(resolve, delay))
+    try {
+      if (statSync(path).size > 0) return true
+    } catch { /* 尚未可见，继续等下一次 */ }
+  }
+  return false
+}
+
 export interface InstallSubtitleDeps {
   stagedFiles: Map<string, string>
   /** Every target this batch task covers, each with its OWN outDir (dirname(target.videoPath),
@@ -396,6 +413,12 @@ export interface InstallSubtitleDeps {
    *  （probeEmbeddedLastCueSec：ffprobe 列文本轨 + ffmpeg -ss -copyts 抽末句）。测试注入桩，
    *  避免单测真的 spawn ffmpeg。返回 available=false 表示参照不可用，调用方退回旧门槛拒装。 */
   probeEmbeddedEnd?: (videoPath: string, fromSec: number) => Promise<EmbeddedLastCueResult>
+  /** #42：装盘后确认目标文件可见（默认等待后精确 stat；测试注入即时/模拟实现）。 */
+  confirmInstall?: (path: string) => Promise<boolean>
+  /** #42：底层装盘实现（默认 stagingSandbox.install；测试可模拟「返回成功但文件不可见」）。 */
+  installFile?: (stagedPath: string, finalPath: string) => Promise<InstallResult | InstallConflict>
+  /** #42：装盘尝试次数（默认 2：首次 + 1 次重试）。 */
+  installAttempts?: number
 }
 
 export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
@@ -588,15 +611,44 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
         }
       } catch { /* 判断不了就放行，绝不让附加检查把正常安装弄挂 */ }
 
-      const result = await install(stagedPath, finalPath)
-      // H1（2026-07-18 数据安全审计——防静默覆盖）：finalPath 已存在时 install() 不改名、不覆盖，
-      // 原样把冲突报回来——这里把它转成给 agent 的 error 文案：agent 据此可以自行判断，比如这份
-      // 字幕其实已经在了就直接 finalize 收工，或者换一个 langTag 重新安装。
-      if ('conflict' in result) {
+      // #42 / C6：装盘后「落盘确认 + 失败重试」。rclone/AList 挂载上 rename 偶发返回成功但远端
+      // MOVE 失败（缓存被清 → 目标目录实际没文件）；不能只凭 rename 返回值就报成功。
+      // 确认不可见时用保留的候选字节（rawForFingerprint）重试装盘，最多 2 次尝试；仍不可见则
+      // 如实返回 error（不写指纹、不返回 path）。H1 冲突语义原样保留：遇到 conflict 立即返回。
+      const installFile = deps.installFile ?? install
+      const confirmInstall = deps.confirmInstall ?? confirmInstallVisible
+      const maxAttempts = Math.max(1, deps.installAttempts ?? INSTALL_MAX_ATTEMPTS)
+      const retryPath = `${stagedPath}.retry`
+      let installedPath: string | null = null
+      try {
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          if (attempt > 1) writeFileSync(retryPath, rawForFingerprint)
+          const result = await installFile(attempt === 1 ? stagedPath : retryPath, finalPath)
+          // H1（2026-07-18 数据安全审计——防静默覆盖）：finalPath 已存在时 install() 不改名、不覆盖，
+          // 原样把冲突报回来——这里把它转成给 agent 的 error 文案：agent 据此可以自行判断，比如这份
+          // 字幕其实已经在了就直接 finalize 收工，或者换一个 langTag 重新安装。
+          if ('conflict' in result) {
+            return {
+              error: `refusing to overwrite existing file at ${result.path} — a file already exists at this ` +
+                `location (a hand-placed subtitle, or a leftover from a previous run). If it is already correct, ` +
+                `finalize without reinstalling; otherwise pick a different langTag.`,
+            }
+          }
+          if (await confirmInstall(result.path)) {
+            installedPath = result.path
+            break
+          }
+          console.error(
+            `[subtitle-install] install confirm failed (attempt ${attempt}/${maxAttempts}): ${finalPath}`,
+          )
+        }
+      } finally {
+        try { if (existsSync(retryPath)) unlinkSync(retryPath) } catch { /* 临时文件清理失败不影响结论 */ }
+      }
+      if (!installedPath) {
         return {
-          error: `refusing to overwrite existing file at ${result.path} — a file already exists at this ` +
-            `location (a hand-placed subtitle, or a leftover from a previous run). If it is already correct, ` +
-            `finalize without reinstalling; otherwise pick a different langTag.`,
+          error: `installed subtitle is not visible at ${finalPath} after ${maxAttempts} attempts — ` +
+            `storage may have dropped the move; refusing to report success`,
         }
       }
       // W1: only record on a genuine successful install — a conflict/error above must never poison
@@ -618,7 +670,7 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
           )
         }
       }
-      return { path: result.path, ...(facts ? { facts } : {}) }
+      return { path: installedPath, ...(facts ? { facts } : {}) }
     },
   })
 }

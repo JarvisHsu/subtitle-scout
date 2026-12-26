@@ -7639,6 +7639,122 @@ describe('ScoutDaemonV2.requestInspect · 手动点火', () => {
     expect(subtitleWorker, 'C26：同一实例的自然巡检仍须滤退避').toHaveBeenCalledTimes(1)
     db.close()
   })
+
+  // ── #43 / C4：到点字幕补漏由主循环自动拉起（不靠 12h 巡检 / 手工按需接口）─────────
+  function seedSubtitleRow(
+    db: ReturnType<typeof openDb>, now: number,
+    opts?: { subStatus?: string | null; recheckAfter?: number | null },
+  ) {
+    db.prepare(`INSERT INTO works (id, title, media_type, created_at, updated_at) VALUES (?,?,?,?,?)`)
+      .run('tmdb:due', 'Due Show', 'tv', now, now)
+    db.prepare(`INSERT INTO files (path, dir, filename, size, mtime, work_dir, work_id, needs_subtitle, sub_status, recheck_after, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(VIDEO, '/media/C', 'E01.mkv', BIG, 1000, '/media/C', 'tmdb:due', 1,
+        opts?.subStatus ?? null, opts?.recheckAfter === undefined ? now - 1000 : opts.recheckAfter, now)
+  }
+
+  it('🔴 #43：到点条目在维护拍内自动开始处理（不调任何手动接口）', async () => {
+    const db = openDb(':memory:')
+    const now = 1_000_000_000_000
+    seedSubtitleRow(db, now)
+    const subtitleWorker = vi.fn(async (_task: { title: string }) => ({ installed: [], no_safe_match: [], retry_later: [], hardsub_assumed: [] }))
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      ...backoffMedia(subtitleWorker),
+      inspectEveryMs: () => Number.MAX_SAFE_INTEGER,
+      maintenanceTickMs: 1,
+      sleep: undefined,
+      now: () => now,
+      subtitleBackfillMinIntervalMs: 60_000,
+    }))
+    db.prepare(`INSERT INTO meta (key, value) VALUES ('last_inspect_at', ?)`).run(String(now))
+
+    const ctrl = new AbortController()
+    const p = daemon.run(ctrl.signal)
+    await vi.waitFor(() => { expect(subtitleWorker).toHaveBeenCalled() }, { timeout: 5000 })
+    expect(subtitleWorker.mock.calls[0][0].title).toBe('Due Show')
+    ctrl.abort()
+    await p
+    expect(pathsInDb(db)).toEqual([VIDEO])
+    db.close()
+  })
+
+  it('#43：退避未到点的行不触发自动补漏', async () => {
+    const db = openDb(':memory:')
+    const now = 1_000_000_000_000
+    seedSubtitleRow(db, now, { recheckAfter: now + 16 * 3600_000 })
+    const subtitleWorker = vi.fn(async () => ({ installed: [], no_safe_match: [], retry_later: [], hardsub_assumed: [] }))
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      ...backoffMedia(subtitleWorker),
+      inspectEveryMs: () => Number.MAX_SAFE_INTEGER,
+      maintenanceTickMs: 1,
+      sleep: undefined,
+      now: () => now,
+    }))
+    db.prepare(`INSERT INTO meta (key, value) VALUES ('last_inspect_at', ?)`).run(String(now))
+    const ctrl = new AbortController()
+    const p = daemon.run(ctrl.signal)
+    await new Promise(r => setTimeout(r, 80))
+    ctrl.abort()
+    await p
+    expect(subtitleWorker).not.toHaveBeenCalled()
+    expect(pathsInDb(db)).toEqual([VIDEO])
+    db.close()
+  })
+
+  it('#43：到点的停牌行先放回队列并被自动补漏取走', async () => {
+    const db = openDb(':memory:')
+    const now = 1_000_000_000_000
+    seedSubtitleRow(db, now, { subStatus: 'unsolvable', recheckAfter: now - 1000 })
+    const subtitleWorker = vi.fn(async (_task: { title: string }) => ({ installed: [], no_safe_match: [], retry_later: [], hardsub_assumed: [] }))
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      ...backoffMedia(subtitleWorker),
+      inspectEveryMs: () => Number.MAX_SAFE_INTEGER,
+      maintenanceTickMs: 1,
+      sleep: undefined,
+      now: () => now,
+      subtitleBackfillMinIntervalMs: 60_000,
+    }))
+    db.prepare(`INSERT INTO meta (key, value) VALUES ('last_inspect_at', ?)`).run(String(now))
+    const ctrl = new AbortController()
+    const p = daemon.run(ctrl.signal)
+    await vi.waitFor(() => { expect(subtitleWorker).toHaveBeenCalled() }, { timeout: 5000 })
+    expect(subtitleWorker.mock.calls[0][0].title).toBe('Due Show')
+    ctrl.abort()
+    await p
+    db.close()
+  })
+
+  it('#43：冷却限流——同一时刻连续检查只触发一次自动补漏', async () => {
+    const db = openDb(':memory:')
+    const now = 1_000_000_000_000
+    seedSubtitleRow(db, now)
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      ...backoffMedia(vi.fn()),
+      now: () => now,
+      subtitleBackfillMinIntervalMs: 60_000,
+    }))
+    const runSpy = vi.spyOn(daemon as any, 'runSubtitleQueue').mockResolvedValue(undefined)
+    expect(await (daemon as any).maybeRunDueSubtitleBackfill()).toBe(true)
+    expect(await (daemon as any).maybeRunDueSubtitleBackfill()).toBe(false)
+    expect(runSpy).toHaveBeenCalledTimes(1)
+    runSpy.mockRestore()
+    db.close()
+  })
+
+  it('#43：workPermitted=false 不触发自动补漏', async () => {
+    const db = openDb(':memory:')
+    const now = 1_000_000_000_000
+    seedSubtitleRow(db, now)
+    const worker = vi.fn(async () => ({ installed: [], no_safe_match: [], retry_later: [], hardsub_assumed: [] }))
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      ...backoffMedia(worker),
+      now: () => now,
+      workPermitted: () => false,
+    }))
+    expect(await (daemon as any).maybeRunDueSubtitleBackfill()).toBe(false)
+    expect(worker).not.toHaveBeenCalled()
+    db.close()
+  })
 })
 
 // 巡检频率可配置（2026-08-28）：clampInterval 防呆 + inspectEveryMs getter 化。
