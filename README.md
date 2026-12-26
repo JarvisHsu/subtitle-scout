@@ -72,6 +72,7 @@ docker compose exec subtitle-scout node dist/cli/index.js auth reset          # 
 
 ## 更多文档
 
+- 产品目标态（做到什么算数）与能力矩阵：[docs/PRODUCT.md](docs/PRODUCT.md) ・ [docs/capability-matrix.md](docs/capability-matrix.md)
 - 完整说明书（安装每一步、全部环境变量、FAQ、英文原始内容）：[docs/manual.md](docs/manual.md)
 - 各字幕站和大模型 key 怎么申请：[docs/GET_CREDENTIALS.md](docs/GET_CREDENTIALS.md)
 - 程序处理一个文件的流程（交互架构图）：[docs/diagrams/architecture.html](docs/diagrams/architecture.html)
