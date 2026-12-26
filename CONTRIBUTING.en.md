@@ -45,9 +45,14 @@ Run whichever side you touched; CI on Linux is the source of truth. On Windows a
 
 ## PR checklist
 
-1. What changed and why.
+1. What changed and why; state which product capability it advances (C1–C6, see `docs/PRODUCT.md`).
 2. How it was verified (commands, results).
-3. Any data / deployment impact (DB schema, env vars, compose image or mounts).
+3. How do we know it works **without manual triggering**? Scheduling/self-healing changes must verify the automatic path (manual endpoints or hand-edited data are diagnosis only), and update the matching row in `docs/capability-matrix.md`.
+4. Any data / deployment impact (DB schema, env vars, compose image or mounts).
+
+### Definition of Done (capability gaps)
+
+The maintainer / an agent is not part of the runtime; manual work never counts as done. A capability gap is done only when: (1) it fixes an automatic product capability, not one row; (2) tests/CI guard it; (3) online regression evidence comes from the automatic path; (4) `docs/capability-matrix.md` is updated.
 
 ## Documentation
 
