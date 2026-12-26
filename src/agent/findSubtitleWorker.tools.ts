@@ -8,6 +8,7 @@ import { runResolve, type FetchAdapter } from '../adapters/fetchLib.js'
 import { downloadDirect } from '../adapters/download/direct.js'
 import { writeSubtitle } from '../files/subtitleWriter.js'
 import { inspectSubtitle, subtitleDialogueFingerprint } from '../files/subtitleInspect.js'
+import { probeEmbeddedLastCueSec, type EmbeddedLastCueResult } from '../files/embeddedReference.js'
 import { languageForTag, listSidecarLanguages, listTargetSidecarNames } from '../files/sidecar.js'
 import { decodeToUtf8 } from '../files/subtitleEncoding.js'
 import { install } from '../files/stagingSandbox.js'
@@ -391,6 +392,10 @@ export interface InstallSubtitleDeps {
    *  这份记账的引用；只有从一开始就不会在同一个工具实例上装两个不同 target 的旧测试夹具
    *  才不受影响（它们的行为在这次改动前后本就相同）。 */
   installedFingerprints?: Map<string, string>
+  /** #35：错版门槛的内嵌字幕参照探针（视频路径, 从第几秒开始抽）。省略时用真实实现
+   *  （probeEmbeddedLastCueSec：ffprobe 列文本轨 + ffmpeg -ss -copyts 抽末句）。测试注入桩，
+   *  避免单测真的 spawn ffmpeg。返回 available=false 表示参照不可用，调用方退回旧门槛拒装。 */
+  probeEmbeddedEnd?: (videoPath: string, fromSec: number) => Promise<EmbeddedLastCueResult>
 }
 
 export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
@@ -532,9 +537,18 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
       } catch { /* readdir 失败：fail-open，继续走 install 的 H1/路径防护 */ }
 
       // #26：装之前先看「版本对不对」。读刚下载到临时目录的候选字幕（装完会被移走），
-      // 看最后一句话是不是明显早于影片结尾：短了 60 秒以上、并且超过片长 2% → 直接拒装。
+      // 看最后一句话是不是明显早于影片结尾：短了 60 秒以上、并且超过片长 2% → 疑似拒装。
+      // #35：但片尾常常几分钟没有对白（音乐/演职员表），正常字幕本来就该在片尾前几分钟结束
+      // （VisionQuest E01 被拒候选末句 2907.9s == 内嵌英文字幕末句 2907.9s，片长 3201s）。
+      // 所以超阈值时先用影片自带的内嵌文本字幕轨核对（只在即将拒装时才跑，正常安装零开销）：
+      // 内嵌字幕也在候选末句附近结束（晚不超过 60 秒，或它在候选末句前 60 秒之后已无 cue）→ 放行；
+      // 内嵌字幕在候选之后还继续（晚超过 60 秒）→ 候选确实短了 → 拒装；参照不可用/探测失败 → 退回旧门槛拒装。
       // 判断不了（缺时长 / 读不出字幕）就放行，不误杀；计算异常也只当判断不了。
-      let facts: { lastCueSec: number; durationSec: number; shortfallSec: number } | undefined
+      const EMBEDDED_REF_LOOKBACK_SEC = 60
+      const EMBEDDED_REF_TOLERANCE_SEC = 60
+      let facts: {
+        lastCueSec: number; durationSec: number; shortfallSec: number; embeddedLastCueSec?: number | null
+      } | undefined
       try {
         const dur = target.durationSec
         if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
@@ -544,13 +558,30 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
             const shortfallSec = Math.round((dur - lastCueSec) * 10) / 10
             facts = { lastCueSec, durationSec: dur, shortfallSec }
             if (shortfallSec > Math.max(60, dur * 0.02)) {
-              console.error(
-                `[subtitle-install] duration fact REJECT: ${target.videoFilename} lastCue=${lastCueSec}s ` +
-                `duration=${dur}s shortfall=${shortfallSec}s`,
-              )
-              return {
-                error: `refusing to install: subtitle looks like a wrong/incomplete version ` +
-                  `(ends at ${lastCueSec}s, ${shortfallSec}s short of video duration ${dur}s) — pick another candidate`,
+              let ref: EmbeddedLastCueResult = { available: false, lastCueSec: null }
+              try {
+                const probe = deps.probeEmbeddedEnd ?? probeEmbeddedLastCueSec
+                ref = await probe(videoPath, Math.max(0, lastCueSec - EMBEDDED_REF_LOOKBACK_SEC))
+              } catch { ref = { available: false, lastCueSec: null } }
+              const refEndsNear = ref.available
+                && (ref.lastCueSec === null || ref.lastCueSec - lastCueSec <= EMBEDDED_REF_TOLERANCE_SEC)
+              if (refEndsNear) {
+                // 片尾无对白：内嵌字幕也在同处结束 → 候选是完整的，放行（facts 带上参考末句）。
+                facts = { ...facts, embeddedLastCueSec: ref.lastCueSec }
+              } else {
+                console.error(
+                  `[subtitle-install] duration fact REJECT: ${target.videoFilename} lastCue=${lastCueSec}s ` +
+                  `duration=${dur}s shortfall=${shortfallSec}s ` +
+                  (ref.available ? `embeddedLastCue=${ref.lastCueSec ?? 'none'}s` : 'embeddedRef=unavailable'),
+                )
+                return {
+                  error: `refusing to install: subtitle looks like a wrong/incomplete version ` +
+                    `(ends at ${lastCueSec}s, ${shortfallSec}s short of video duration ${dur}s)` +
+                    (ref.available && ref.lastCueSec != null
+                      ? `; embedded subtitle continues to ${ref.lastCueSec}s`
+                      : '') +
+                    ` — pick another candidate`,
+                }
               }
             }
           }
@@ -573,12 +604,19 @@ export function makeInstallSubtitleTool(deps: InstallSubtitleDeps) {
       // 它无法作去重依据,存了也只会让后续空指纹字幕误撞。
       if (dialogueFingerprint !== null) installedFingerprints.set(fingerprintKey, dialogueFingerprint)
       // #26：时长检查已在 install 之前完成（超阈值的上面已 return error）；成功装盘只记
-      // facts 与一行日志（不再有 warnings 字段）。
+      // facts 与一行日志（不再有 warnings 字段）。#35：经内嵌字幕参照放行的记 ACCEPT 行。
       if (facts) {
-        console.error(
-          `[subtitle-install] duration fact: ${target.videoFilename} lastCue=${facts.lastCueSec}s ` +
-          `duration=${facts.durationSec}s shortfall=${facts.shortfallSec}s`,
-        )
+        if (facts.embeddedLastCueSec !== undefined) {
+          console.error(
+            `[subtitle-install] duration fact ACCEPT: ${target.videoFilename} lastCue=${facts.lastCueSec}s ` +
+            `duration=${facts.durationSec}s shortfall=${facts.shortfallSec}s embeddedRef=${facts.embeddedLastCueSec ?? 'none'}s`,
+          )
+        } else {
+          console.error(
+            `[subtitle-install] duration fact: ${target.videoFilename} lastCue=${facts.lastCueSec}s ` +
+            `duration=${facts.durationSec}s shortfall=${facts.shortfallSec}s`,
+          )
+        }
       }
       return { path: result.path, ...(facts ? { facts } : {}) }
     },
