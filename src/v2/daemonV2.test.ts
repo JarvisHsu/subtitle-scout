@@ -7757,6 +7757,53 @@ describe('ScoutDaemonV2.requestInspect · 手动点火', () => {
     expect(worker).not.toHaveBeenCalled()
     db.close()
   })
+
+  it('#45：绑定复核解绑触发的自动巡检按自然口径滤退避（不重跑退避中的字幕）', async () => {
+    const db = openDb(':memory:')
+    const now = 1_000_000_000_000
+    const MOV = '/media/Col/Spider-Man.2.2004.UHD.mkv'
+    const SUBV = '/media/TV/Show/E01.mkv'
+    db.prepare(`INSERT INTO works (id, title, year, media_type, created_at, updated_at) VALUES (?,?,?,?,?,?)`)
+      .run('tmdb:557', 'Spider-Man', 2002, 'movie', now, now)
+    db.prepare(`INSERT INTO works (id, title, media_type, created_at, updated_at) VALUES (?,?,?,?,?)`)
+      .run('tmdb:other', 'Other Show', 'tv', now, now)
+    db.prepare(`INSERT INTO files (path, dir, filename, size, mtime, work_dir, work_id, identify_gate_version, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(MOV, '/media/Col', 'Spider-Man.2.2004.UHD.mkv', BIG, 1000, '/media/Col', 'tmdb:557', 2, now)
+    db.prepare(`INSERT INTO files (path, dir, filename, size, mtime, work_dir, work_id, needs_subtitle, recheck_after, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)`)
+      .run(SUBV, '/media/TV/Show', 'E01.mkv', BIG, 1000, '/media/TV/Show', 'tmdb:other', 1, now + 16 * 3600_000, now)
+    const subtitleWorker = vi.fn(async () => ({ installed: [], no_safe_match: [], retry_later: [], hardsub_assumed: [] }))
+    const identifySpy = vi.fn(async () => ({ tmdbId: null, title: null, reason: 'noop' }))
+    const daemon = new ScoutDaemonV2(mkDeps(db, {
+      roots: ['/media'],
+      ...fakeFs({ '/media': [MOV, SUBV] }),
+      fileExists: (p: string) => p === MOV || p === SUBV,
+      subtitleWorker: subtitleWorker as any,
+      identify: {
+        db,
+        runIdentify: identifySpy,
+        worker: { model: {} as any, tmdb: { search: async () => [], getDetails: async () => null } } as any,
+      },
+      inspectEveryMs: () => Number.MAX_SAFE_INTEGER,
+      maintenanceTickMs: 1,
+      sleep: undefined,
+      now: () => now,
+    }))
+    db.prepare(`INSERT INTO meta (key, value) VALUES ('last_inspect_at', ?)`).run(String(now))
+    const ctrl = new AbortController()
+    const p = daemon.run(ctrl.signal)
+    await vi.waitFor(() => {
+      const row = db.prepare('SELECT work_id FROM files WHERE path = ?').get(MOV) as { work_id: string | null }
+      expect(row.work_id).toBeNull()
+    }, { timeout: 5000 })
+    await new Promise(r => setTimeout(r, 300))
+    expect(identifySpy).toHaveBeenCalled()
+    expect(subtitleWorker, '退避中的字幕行不应被绑定复核自动巡检顺带重跑').not.toHaveBeenCalled()
+    ctrl.abort()
+    await p
+    db.close()
+  })
 })
 
 // 巡检频率可配置（2026-08-28）：clampInterval 防呆 + inspectEveryMs getter 化。

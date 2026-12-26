@@ -618,6 +618,8 @@ export class ScoutDaemonV2 {
   /** 带外完整巡检请求标志（`requestInspect()` 置位，run() 主循环取件后清位）。
    *  与 scanRequested 同型：HTTP 线程只置位，主循环串行取件，避免两个 runInspection 并发。 */
   private inspectRequested = false
+  /** #45：本次 inspectRequested 由「绑定复核解绑后自动补跑」置位（不滤退避——自然巡检口径，不重跑退避中的字幕/翻译）；人工 requestInspect 仍含退避。 */
+  private autoInspectNoBackoff = false
 
   /** 下一轮巡检**跳过它自己的扫描**（阶段 1）。只由"扫描发现新增文件→抢跑"这一条路置位：
    *  那一轮之所以存在，就是因为扫描刚刚完整跑完（含 detect/probe/judge）。不跳的话
@@ -766,6 +768,7 @@ export class ScoutDaemonV2 {
   requestInspect(): 'queued' | 'already_running' | 'accepted_starting' {
     if (this.inspecting) return 'already_running'
     this.inspectRequested = true
+    this.autoInspectNoBackoff = false
     this.wakeIdle?.()
     return this.startupStep === null ? 'queued' : 'accepted_starting'
   }
@@ -1063,6 +1066,9 @@ export class ScoutDaemonV2 {
       if (rv.unbound > 0) {
         this.deps.log(`绑定复核解绑 ${rv.unbound} 条电影 → 排队一轮巡检自动重认`)
         this.inspectRequested = true
+        // 这是自动补跑的巡检：按自然巡检口径（滤掉退避中的条目），不能把用户退避中的
+        // 字幕/翻译也全量重跑一遍（#45 线上曾误触 Kakegurui 退避重跑）。
+        this.autoInspectNoBackoff = true
       }
     } catch (e) {
       this.deps.log(`warn: 绑定复核失败（隔离，下轮巡检重试）: ${String(e)}`)
@@ -1187,7 +1193,8 @@ export class ScoutDaemonV2 {
           this.deps.log(`巡检开始 (距上次 ${lastInspectAt === 0 ? '(冷启动)' : `${Math.round((now - lastInspectAt) / 3600000)}h`})`)
           this.emit({ type: 'activity', message: '巡检开始', data: { inspectRound: 'start' } })
           try {
-            this.skipBackoffThisInspect = true
+            this.skipBackoffThisInspect = !this.autoInspectNoBackoff
+            this.autoInspectNoBackoff = false
             await this.runInspection(signal)
             this.writeLastInspectAt(now)
             this.inspectRetryAfter = 0
