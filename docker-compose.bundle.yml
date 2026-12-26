@@ -30,9 +30,8 @@ services:
       - "8096:8096"
     volumes:
       - ./jellyfin-config:/config
-      # 宿主机根目录挂载到 /hostroot（与 subtitle-scout 服务一致）——在 Jellyfin 的媒体库
-      # 向导里按 /hostroot/<宿主机绝对路径> 添加目录，不再硬编码 Movies/TV
-      - /:/hostroot
+      # 安全默认（#11）：与 subtitle-scout 服务一致，只挂媒体目录（宿主机 ./media，可用 MEDIA_DIR 覆盖）
+      - ${MEDIA_DIR:-./media}:/media
 
   subtitle-scout:
     image: ghcr.io/jarvishsu/subtitle-scout:latest
@@ -79,14 +78,14 @@ services:
       FFPROBE_PATH: ${FFPROBE_PATH:-/usr/bin/ffprobe}
       # 整理归档根（默认库根上一级；容器挂载下建议显式配，见 .env.example）
       REALIGN_ARCHIVE_ROOT: ${REALIGN_ARCHIVE_ROOT:-}
-      # 媒体守备目录(dashboard 设置页优先;此处为首启种子,容器内路径)
-      MEDIA_ROOTS: ${MEDIA_ROOTS:-}
+      # 媒体守备目录首启种子（dashboard 设置页优先）；默认 /media 对应下方媒体目录挂载
+      MEDIA_ROOTS: ${MEDIA_ROOTS:-/media}
       SUBTITLE_SCOUT_CACHE_DIR: /cache
       TZ: ${TZ:-Asia/Shanghai}
       DASHBOARD_PORT: ${DASHBOARD_PORT:-8099}
       TRUST_PROXY: ${TRUST_PROXY:-false}
       DASHBOARD_TOKEN: ${DASHBOARD_TOKEN:-}
     volumes:
-      # 宿主机根目录挂载到 /hostroot——用户通过 UI 自由选择要扫描的目录，不再硬编码 Movies/TV
-      - /:/hostroot
+      # 安全默认（#11）：只挂媒体目录（宿主机 ./media，可用 MEDIA_DIR 覆盖）；不再默认挂宿主机根目录。
+      - ${MEDIA_DIR:-./media}:/media
       - ./cache:/cache
