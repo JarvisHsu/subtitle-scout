@@ -30,8 +30,24 @@ describe('probeEmbeddedSubtitles', () => {
     const execFileImpl = fakeExecFile(() => ({ stdout: TWO_TRACK_JSON }))
     const result = await probeEmbeddedSubtitles('/media/movie.mkv', { execFileImpl })
     expect(result).toEqual([
-      { lang: 'chi', codec: 'subrip', isImageBased: false },
+      { lang: 'chi', codec: 'subrip', isImageBased: false, title: '简体中文' },
       { lang: 'eng', codec: 'hdmv_pgs_subtitle', isImageBased: true },
+    ])
+  })
+
+  it('carries optional title / forced when ffprobe reports them (#35 对白轨识别)', async () => {
+    const execFileImpl = fakeExecFile(() => ({
+      stdout: JSON.stringify({
+        streams: [
+          { index: 4, codec_name: 'subrip', codec_type: 'subtitle', tags: { language: 'eng', title: 'SDH' } },
+          { index: 5, codec_name: 'subrip', codec_type: 'subtitle', tags: { language: 'jpn' }, disposition: { forced: 1 } },
+        ],
+      }),
+    }))
+    const result = await probeEmbeddedSubtitles('/media/movie.mkv', { execFileImpl })
+    expect(result).toEqual([
+      { lang: 'eng', codec: 'subrip', isImageBased: false, title: 'SDH' },
+      { lang: 'jpn', codec: 'subrip', isImageBased: false, forced: true },
     ])
   })
 
@@ -74,7 +90,7 @@ describe('probeEmbeddedSubtitles', () => {
       stdout: JSON.stringify({ streams: [{ index: 2, codec_name: 'ass', codec_type: 'subtitle', tags: { title: 'Forced' } }] }),
     }))
     const result = await probeEmbeddedSubtitles('/media/movie.mkv', { execFileImpl })
-    expect(result).toEqual([{ lang: null, codec: 'ass', isImageBased: false }])
+    expect(result).toEqual([{ lang: null, codec: 'ass', isImageBased: false, title: 'Forced' }])
   })
 
   describe('binary resolution order', () => {

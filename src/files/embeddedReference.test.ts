@@ -16,6 +16,9 @@ function mkExec(handler: (bin: string, args: string[]) => { out?: string; err?: 
 
 const PROBE_OK = (streams: unknown[]) => JSON.stringify({ streams })
 
+const SRT_2907 = '1\n00:48:20,750 --> 00:48:22,250\nA\n\n2\n00:48:25,542 --> 00:48:27,917\nB\n'
+const SRT_2991 = '1\n00:48:38,375 --> 00:48:40,000\n[buzzing]\n\n2\n00:49:50,042 --> 00:49:51,792\n[phone ringing]\n'
+
 describe('lastSrtCueEndSec', () => {
   it('取最晚的 cue 结束时间，兼容逗号/点毫秒', () => {
     const srt = [
@@ -32,32 +35,75 @@ describe('lastSrtCueEndSec', () => {
   })
 })
 
-describe('probeEmbeddedLastCueSec（#35 内嵌字幕参照）', () => {
-  it('多条文本轨取最大值；图片轨跳过；带 -ss -copyts 从候选末句前 60 秒开始抽', async () => {
+describe('probeEmbeddedLastCueSec（#35 内嵌字幕参照 · 只用对白轨）', () => {
+  it('E01 场景：对白轨 2907.9s、SDH 轨 2991.8s（[buzzing]/[phone ringing]）、forced 轨 100s、图片轨 → 只用对白轨 2907.9s', async () => {
     const calls: string[][] = []
-    const exec = mkExec((bin, args) => {
+    const exec = mkExec((_bin, args) => {
       calls.push(args)
       if (args.includes('-show_streams')) {
-        return { out: PROBE_OK([
-          { codec_name: 'subrip', tags: { language: 'eng' } },
-          { codec_name: 'hdmv_pgs_subtitle', tags: { language: 'chi' } },
-          { codec_name: 'subrip', tags: { language: 'eng', title: 'SDH' } },
-        ]) }
+        return {
+          out: PROBE_OK([
+            { codec_name: 'subrip', tags: { language: 'eng' } },
+            { codec_name: 'hdmv_pgs_subtitle', tags: { language: 'chi' } },
+            { codec_name: 'subrip', tags: { language: 'eng', title: 'SDH' } },
+            { codec_name: 'subrip', tags: { language: 'jpn' }, disposition: { forced: 1 } },
+          ]),
+        }
       }
       const map = args[args.indexOf('-map') + 1]
-      if (map === '0:s:0') return { out: '1\n00:48:20,750 --> 00:48:22,250\nA\n\n2\n00:48:25,542 --> 00:48:27,917\nB\n' }
-      if (map === '0:s:2') return { out: '1\n00:48:25,000 --> 00:48:27,000\nC\n' }
+      if (map === '0:s:0') return { out: SRT_2907 }
+      if (map === '0:s:2') return { out: SRT_2991 }
+      if (map === '0:s:3') return { out: '1\n00:00:01,000 --> 00:00:02,000\nF\n' }
       return { out: '' }
     })
-    const r = await probeEmbeddedLastCueSec('/v.mkv', 2847.9, { execFileImpl: exec, ffprobePath: '/usr/bin/ffprobe', ffmpegPath: '/usr/bin/ffmpeg' })
+    const r = await probeEmbeddedLastCueSec('/v.mkv', 2847.9, {
+      execFileImpl: exec, ffprobePath: '/usr/bin/ffprobe', ffmpegPath: '/usr/bin/ffmpeg',
+    })
     expect(r).toEqual({ available: true, lastCueSec: 2907.9 })
     const maps = calls.filter((a) => a.includes('-map')).map((a) => a[a.indexOf('-map') + 1])
-    expect(maps).toEqual(['0:s:0', '0:s:2']) // 图片轨 0:s:1 没被调用
+    expect(maps).toEqual(['0:s:0']) // SDH 轨 / forced 轨 / 图片轨都不参与
     for (const a of calls.filter((x) => x.includes('-map'))) {
       expect(a).toContain('-copyts')
       expect(a[a.indexOf('-ss') + 1]).toBe('2847.9')
       expect(a).toContain('pipe:1')
     }
+  })
+
+  it('没有 SDH 标记的 multiple 对白轨：取较早的末句（min），避免某条轨多出的片尾歌词拖晚', async () => {
+    const maps: string[] = []
+    const exec = mkExec((_bin, args) => {
+      if (args.includes('-show_streams')) {
+        return { out: PROBE_OK([{ codec_name: 'subrip', tags: { language: 'eng' } }, { codec_name: 'subrip', tags: { language: 'eng' } }]) }
+      }
+      const map = args[args.indexOf('-map') + 1]
+      maps.push(map)
+      if (map === '0:s:0') return { out: SRT_2907 }
+      return { out: '1\n00:49:00,000 --> 00:49:02,500\nLyric\n' } // 2942.5
+    })
+    const r = await probeEmbeddedLastCueSec('/v.mkv', 2847.9, { execFileImpl: exec })
+    expect(r).toEqual({ available: true, lastCueSec: 2907.9 })
+    expect(maps).toEqual(['0:s:0', '0:s:1'])
+  })
+
+  it('只有 SDH 轨可用时退回用 SDH', async () => {
+    const exec = mkExec((_bin, args) => {
+      if (args.includes('-show_streams')) return { out: PROBE_OK([{ codec_name: 'subrip', tags: { title: 'English SDH' } }]) }
+      return { out: SRT_2991 }
+    })
+    expect(await probeEmbeddedLastCueSec('/v.mkv', 2847.9, { execFileImpl: exec })).toEqual({ available: true, lastCueSec: 2991.8 })
+  })
+
+  it('标题带 Forced 也排除；只剩 forced 轨 → available=false', async () => {
+    let ffmpegCalls = 0
+    const exec = mkExec((_bin, args) => {
+      if (args.includes('-show_streams')) {
+        return { out: PROBE_OK([{ codec_name: 'subrip', tags: { title: 'Forced' } }]) }
+      }
+      ffmpegCalls++
+      return { out: '' }
+    })
+    expect(await probeEmbeddedLastCueSec('/v.mkv', 0, { execFileImpl: exec })).toEqual({ available: false, lastCueSec: null })
+    expect(ffmpegCalls).toBe(0)
   })
 
   it('全图片轨 / 无字幕轨 → available=false（不跑 ffmpeg）', async () => {

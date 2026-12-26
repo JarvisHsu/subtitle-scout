@@ -5,8 +5,12 @@
 // 2907.9s、影片内嵌英文字幕末句 2907.9s（片长 3201s）——分秒不差，候选是对的。
 //
 // 本模块给 install_subtitle 一个便宜的办法核对：只从 `fromSec`（候选末句前 60 秒）开始，用 ffmpeg
-// `-ss <fromSec> -copyts` 抽取文本内嵌字幕轨的尾巴，取最晚一句结束时间。多条文本轨取最大值（避免
-// 被只有外语对白的 forced 轨骗过；图片字幕 PGS/DVD 无法抽文本，跳过）。
+// `-ss <fromSec> -copyts` 抽取文本内嵌字幕轨的尾巴。参照只用「对白轨」：
+//   - 图片字幕（PGS/DVD）无法抽文本，跳过；
+//   - forced 轨（只翻外语对白、结束很早）排除，否则会放过真短版；
+//   - SDH 听障轨优先排除（对白后常带 [buzzing] / [phone ringing] 等音效说明，会比对白晚几十秒——
+//     VisionQuest E01 的 SDH 末句 2991.8s 而普通对白轨 2907.9s）；只有 SDH 可用时才退回用 SDH；
+//   - 多条对白轨取**较早**的末句（min），避免某条轨多出的片尾歌词把候选误判成偏短。
 //
 // 返回值契约（load-bearing）：
 // - available=false：探针不可用——ffprobe 失败/超时、没有字幕轨、全是图片轨、某条文本轨抽取失败。
@@ -85,11 +89,13 @@ export async function probeEmbeddedLastCueSec(
     importFfprobeStatic: opts?.importFfprobeStatic,
   })
   if (tracks === null) return unavailable // ffprobe 失败/不可用：不知道
-  const textTrackIdx = tracks
+  const textTracks = tracks
     .map((t, i) => ({ t, i }))
-    .filter((x) => !x.t.isImageBased && x.t.codec !== null)
-    .map((x) => x.i)
-  if (textTrackIdx.length === 0) return unavailable // 无字幕轨 / 全是图片字幕
+    .filter((x) => !x.t.isImageBased && x.t.codec !== null
+      && x.t.forced !== true && !/forced/i.test(x.t.title ?? '')) // forced 轨不参与对白参照
+  if (textTracks.length === 0) return unavailable // 无字幕轨 / 全图片 / 只有 forced 轨
+  const dialogueTracks = textTracks.filter((x) => !isSdhTitle(x.t.title))
+  const chosenIdx = (dialogueTracks.length > 0 ? dialogueTracks : textTracks).map((x) => x.i)
 
   // 同 extractEmbeddedSub.ts 的二进制解析：空白视为未给，回落 PATH 上的 ffmpeg。
   const bin = opts?.ffmpegPath?.trim() || process.env.FFMPEG_PATH?.trim() || 'ffmpeg'
@@ -97,9 +103,9 @@ export async function probeEmbeddedLastCueSec(
   const timeout = opts?.timeoutMs ?? 12_000
   const maxTracks = opts?.maxTracks ?? 6
 
-  let maxRef: number | null = null
+  let minRef: number | null = null
   let probed = 0
-  for (const idx of textTrackIdx.slice(0, maxTracks)) {
+  for (const idx of chosenIdx.slice(0, maxTracks)) {
     let srt: string
     try {
       srt = await execFileAsync(
@@ -118,8 +124,14 @@ export async function probeEmbeddedLastCueSec(
     const end = lastSrtCueEndSec(trimmed)
     if (end === null) return unavailable // 有输出但解析不出时间：未知
     probed++
-    if (maxRef === null || end > maxRef) maxRef = end
+    if (minRef === null || end < minRef) minRef = end
   }
   if (probed === 0) return unavailable
-  return { available: true, lastCueSec: maxRef }
+  return { available: true, lastCueSec: minRef }
+}
+
+/** 听障/字幕说明轨的标题判据（SDH / Hearing Impaired / Closed Captions / 独立 CC 标记）。 */
+function isSdhTitle(title: string | undefined): boolean {
+  if (!title) return false
+  return /sdh|hearing[\s_-]*impaired|closed[\s_-]*captions?|(^|[^a-z])cc([^a-z]|$)/i.test(title)
 }

@@ -6,6 +6,10 @@ export interface EmbeddedSubtitleTrack {
   lang: string | null
   codec: string | null
   isImageBased: boolean
+  /** 轨道标题（ffprobe tags.title），如 "SDH" / "简体中文"；没有就不出现（旧断言形状不变）。 */
+  title?: string
+  /** ffprobe disposition.forced=1 时出现（只翻外语对白的强制轨）。 */
+  forced?: boolean
 }
 
 /** 图形字幕(位图叠加，无法当文本比对)的 codec_name 枚举——探针据此标 isImageBased，
@@ -14,7 +18,8 @@ const IMAGE_BASED_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_su
 
 interface FfprobeStream {
   codec_name?: string
-  tags?: { language?: string }
+  tags?: { language?: string; title?: string }
+  disposition?: { forced?: number }
 }
 
 interface FfprobeShowFormatOutput {
@@ -163,6 +168,9 @@ export async function probeEmbeddedSubtitles(
     lang: stream.tags?.language ?? null,
     codec: stream.codec_name ?? null,
     isImageBased: IMAGE_BASED_CODECS.has(stream.codec_name ?? ''),
+    // 只在有值时展开加入：缺省的轨保持旧形状（既有 toEqual 断言与调用方不受影响）。
+    ...(stream.tags?.title ? { title: stream.tags.title } : {}),
+    ...(stream.disposition?.forced === 1 ? { forced: true } : {}),
   }))
 }
 
