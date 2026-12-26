@@ -64,7 +64,7 @@ docker compose up -d
 ```bash
 docker compose exec subtitle-scout node dist/cli/index.js doctor             # 体检
 docker compose exec subtitle-scout node dist/cli/index.js reconcile-all      # 全库重扫重判
-docker compose exec subtitle-scout node dist/cli/index.js translate-item "/hostroot/.../ep.mkv"   # 单条翻译
+docker compose exec subtitle-scout node dist/cli/index.js translate-item "/media/.../ep.mkv"   # 单条翻译
 docker compose exec subtitle-scout node dist/cli/index.js auth reset          # 忘记管理员密码
 ```
 

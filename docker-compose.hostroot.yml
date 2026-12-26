@@ -1,0 +1,11 @@
+# 高权限叠加文件（可选）：在 UI 里浏览整台宿主机目录树并任选媒体路径。
+# 用法：docker compose -f docker-compose.yml -f docker-compose.hostroot.yml up -d
+# 风险：这把宿主机根目录 / 读写挂进容器（容器内是 root 等价权限），只应在你信任所有能访问监控页的用户的环境中启用；
+# 更严格的做法是保持默认的 ./media:/media 媒体目录挂载（见 docker-compose.yml / SECURITY.md）。
+services:
+  subtitle-scout:
+    volumes:
+      - /:/hostroot
+    environment:
+      # 清空默认 /media 种子，改为在设置页从 /hostroot 里选真实路径
+      MEDIA_ROOTS: ${MEDIA_ROOTS:-}

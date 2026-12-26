@@ -7,6 +7,12 @@ services:
     image: ghcr.io/jarvishsu/subtitle-scout:latest
     container_name: subtitle-scout
     restart: unless-stopped
+    # 安全默认（#11）：不给容器任何提权机会（no-new-privileges），且默认只挂媒体目录（见下方 volumes）。
+    security_opt:
+      - no-new-privileges:true
+    # 可选：以非 root 运行（更严格的隔离）——先 `mkdir -p cache media && sudo chown -R 1000:1000 cache media`，
+    # 再取消下面注释（或改成宿主机上对 ./cache 与媒体目录有读写权限的 UID:GID）：
+    # user: "1000:1000"
     # 容器内 PID 1 默认是 node（Dockerfile CMD 直接跑 dist/cli/index.js）——普通进程不具备
     # init 的孤儿收割职责,异常退出时子孙进程会被重新收养给 PID 1 而 node 不 wait() 它们。
     # init:true 让 Docker 注入内置 tini 作真正的 PID 1,负责收割 + 正确转发终止信号。
@@ -77,16 +83,20 @@ services:
       FFPROBE_PATH: ${FFPROBE_PATH:-/usr/bin/ffprobe}
       # 整理归档根（默认库根上一级；高级配置，dashboard 部署页可见）
       REALIGN_ARCHIVE_ROOT: ${REALIGN_ARCHIVE_ROOT:-}
-      # 媒体守备目录(dashboard 设置页优先;此处为首启种子,容器内路径)
-      # 默认留空：宿主机根挂在 /hostroot 下，目录结构因人而异，无通用默认值可猜。
-      # 留空时首启不播种，去 dashboard 设置页用目录浏览器从 /hostroot 里选。
-      MEDIA_ROOTS: ${MEDIA_ROOTS:-}
+      # 媒体守备目录首启种子（dashboard 设置页优先；首启播种一次）。
+      # 默认 /media —— 对应下方 volumes 的媒体目录挂载（宿主机 ./media，可用 MEDIA_DIR 覆盖）。
+      # 想浏览整台宿主机目录树（高权限）时用：docker compose -f docker-compose.yml -f docker-compose.hostroot.yml up -d
+      # 并在设置页从 /hostroot 里选目录（详见 README / docs/manual.md / SECURITY.md）。
+      MEDIA_ROOTS: ${MEDIA_ROOTS:-/media}
       SUBTITLE_SCOUT_CACHE_DIR: /cache
       TZ: ${TZ:-Asia/Shanghai}
       DASHBOARD_PORT: ${DASHBOARD_PORT:-8099}
       TRUST_PROXY: ${TRUST_PROXY:-false}
       DASHBOARD_TOKEN: ${DASHBOARD_TOKEN:-}
     volumes:
-      # 宿主机根目录挂载到 /hostroot——用户通过 UI 自由选择要扫描的目录，不再硬编码 Movies/TV
-      - /:/hostroot
+      # 安全默认（#11）：只把媒体目录挂进容器（宿主机 ./media，可用 MEDIA_DIR 指定别的路径），
+      # 不再默认把宿主机根目录 / 读写挂进容器。把自己的影视目录放到 ./media 下，或设置
+      # MEDIA_DIR=/你的/媒体目录。需要「在 UI 里浏览整台宿主机并任选路径」的高权限部署见
+      # docker-compose.hostroot.yml（显式叠加才启用 /:/hostroot）。
+      - ${MEDIA_DIR:-./media}:/media
       - ./cache:/cache

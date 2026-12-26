@@ -204,9 +204,10 @@ docker tag ghcr.1ms.run/jarvishsu/subtitle-scout:latest ghcr.io/jarvishsu/subtit
 4. **Add Media Directories**:
    - Go to **Settings** → **Media**
    - Click **Browse** and navigate to your media folder
-   - The default Docker setup mounts your host root at `/hostroot`, so:
-     - Host path `/mnt/media/Movies` → select `/hostroot/mnt/media/Movies`
-     - Host path `/Users/yourname/Media` → select `/hostroot/Users/yourname/Media`
+   - The default Docker setup mounts `./media` (override with `MEDIA_DIR`) at `/media`:
+     - Put your media under the host's `./media` folder → select `/media/...` in the browser
+     - Or set `MEDIA_DIR=/path/to/your/media` in `.env` before starting
+     - For browsing the whole host filesystem (higher privilege), optionally enable the host-root overlay: `docker compose -f docker-compose.yml -f docker-compose.hostroot.yml up -d` and select under `/hostroot/...`
    - Click **Add** to save
 
 > **Same-filesystem rule for the archive dir**: when subtitle-scout reorganizes a media
@@ -312,7 +313,16 @@ docker tag ghcr.1ms.run/jarvishsu/subtitle-scout:latest ghcr.io/jarvishsu/subtit
 3. 运行 `doctor`，确认各项接线状态
 4. 等待首轮扫描完成
 
-**关于媒体目录**：默认 compose 把宿主机根目录挂到 `/hostroot`，目录选择器因此可以访问任意宿主机路径。这个挂载权限较高，只适合你信任所有能访问监控页的用户的环境。更严格的部署可以修改 compose，只挂载媒体目录，例如 `./media:/media`，然后把 `MEDIA_ROOTS` 设为 `/media`；此时不要在设置页选择 `/hostroot` 路径。
+**关于媒体目录**：默认 compose 只把宿主机 `./media`（可用 `MEDIA_DIR` 指定别的目录）挂到容器 `/media`，并把 `MEDIA_ROOTS` 默认设为 `/media`——容器不再默认接触整台宿主机。需要「目录选择器里浏览整台宿主机任意路径」时，显式叠加高权限文件：`docker compose -f docker-compose.yml -f docker-compose.hostroot.yml up -d`（这会把宿主机根目录 `/:/hostroot` 读写挂进容器，只适合你信任所有能访问监控页的用户的环境），然后从 `/hostroot` 里选目录。
+
+**以非 root 运行（可选）**：镜像默认以 root 运行（为兼容任意 bind 挂载）。更严格的部署可以自己建目录并改属主后，在 `docker-compose.yml` 的 `subtitle-scout` 服务加 `user: "1000:1000"`（或你的 UID:GID）：
+
+```bash
+mkdir -p cache media && sudo chown -R 1000:1000 cache media
+# 在 docker-compose.yml 的 subtitle-scout 服务下取消注释 / 加一行：user: "1000:1000"
+```
+
+`docker-compose.yml` 还默认设置了 `no-new-privileges:true`。
 
 > **归档目录同盘规则**：整理（realign）用原子 `rename` 搬媒体目录，绝不退化为拷贝——宁可不搬，
 > 不留半成品库。归档目录（`REALIGN_ARCHIVE_ROOT`，默认库根上一级）与媒体库不在同一文件系统时
@@ -581,7 +591,7 @@ Title (Year)/Season NN/Title SNNENN.ext
 
 ```bash
 docker compose exec subtitle-scout node dist/cli/index.js watch
-docker compose exec subtitle-scout node dist/cli/index.js translate-item "/hostroot/mnt/media/TV/Show/ep.mkv"
+docker compose exec subtitle-scout node dist/cli/index.js translate-item "/media/TV/Show/ep.mkv"
 ```
 
 ---
@@ -598,7 +608,7 @@ docker compose exec subtitle-scout node dist/cli/index.js translate-item "/hostr
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `MEDIA_ROOTS` | 媒体根目录首启种子（逗号分隔，**容器内**路径 = `/hostroot` + 宿主机绝对路径，如 `/hostroot/mnt/media/Movies`；**首启播种一次**，之后以 dashboard 设置页为准）。留空即推荐做法——在设置页用目录浏览器点选 | 空 |
+| `MEDIA_ROOTS` | 媒体根目录首启种子（逗号分隔，**容器内**路径；默认 compose 下为 `/media`，对应宿主机 `./media` / `MEDIA_DIR`；用 hostroot 叠加文件时可填 `/hostroot/...`）。**首启播种一次**，之后以 dashboard 设置页为准 | `/media`（compose 默认；未用 compose 时为空） |
 | `TARGET_LANGUAGES` | 目标字幕语言（逗号分隔 BCP-47；设置页 target_languages 优先于此）。支持程度分层，见[目标语言支持分层](#目标语言支持分层) | `zh` |
 | `TMDB_BASE_URL` / `TMDB_PROXY_URL` | TMDB 反代/代理（墙内直连常被墙时用；网络层基建，key 本身在向导里配）。配置示例见[大陆网络环境](#大陆网络环境tmdb-直连不通怎么办) | 空 |
 | `TMDB_IMAGE_BASE_URL` | TMDB 图片（海报等）基址。值含 `{path}` 时按模板整体替换（`{path}` = `/t/p/w400/xxx.jpg` 这样的完整图片路径）；不含则作为 `https://image.tmdb.org` 的前缀替换 | 空 |
@@ -661,11 +671,11 @@ subtitle-scout 不打任何媒体服务器的 API——它直接扫描磁盘、�
 
 ### Q: 升级后 doctor 显示"媒体根目录不可写" / 存量部署的挂载迁移
 
-**背景**：自 0.1.0 起 compose 改挂宿主机根目录 `/:/hostroot`（用户目录结构千差万别，不再硬编码 `Movies/TV`）。存量部署数据库里 `media_roots` 表存的旧值（如 `/media/movies`）在新挂载下不存在 → doctor 报 media-roots 不可写。
+**背景**：0.1.0 起 compose 曾默认把宿主机根目录挂到 `/hostroot`；自 #11 起默认改为只挂 `./media`（`MEDIA_DIR`）到 `/media`。存量部署按旧 `/hostroot/...` 路径配置过媒体根的，升级后会找不到路径 → doctor 报 media-roots 不可写。
 
-**迁移动作**（一次性，全在监控页里做，不需要碰数据库）：
-1. 打开监控页 Settings → Media，把旧的守备目录（`/media/movies`、`/media/tv` 这类）**删掉**
-2. 用同一页的目录浏览器**重选**：从 `/hostroot` 往下点到你的真实媒体目录（例：宿主机 `/mnt/media/Movies` → 选中 `/hostroot/mnt/media/Movies`）
+**迁移动作**（二选一）：
+- **继续用整机浏览**：启动时叠加高权限文件 `docker compose -f docker-compose.yml -f docker-compose.hostroot.yml up -d`（保留 `/hostroot` 挂载，现有路径不用改）。
+- **改用默认媒体目录（推荐）**：把媒体放到 `./media` 或 `.env` 设 `MEDIA_DIR=/你的/媒体目录`，然后在监控页 Settings → Media 删掉旧 `/hostroot/...` 守备目录，用目录浏览器从 `/media` 里重选（例：宿主机 `/mnt/media/Movies` 映射为 `/media/Movies`）。
 3. 跑 `docker compose exec subtitle-scout node dist/cli/index.js doctor` 确认 media-roots 与 mount-capabilities 都是绿灯
 
 **数据库无损**：媒体库元数据（识别记录、字幕历史）不受影响——只是守备目录的路径表达形式变了，文件本身一直在原处。
