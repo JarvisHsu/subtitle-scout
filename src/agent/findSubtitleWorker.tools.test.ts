@@ -19,7 +19,7 @@ interface DownloadCandidateOutput {
 interface InstallSubtitleOutput {
   path: string | null
   error?: string
-  facts?: { lastCueSec: number; durationSec: number; shortfallSec: number }
+  facts?: { lastCueSec: number; durationSec: number; shortfallSec: number; embeddedLastCueSec?: number | null }
   warnings?: string[]
 }
 
@@ -996,11 +996,16 @@ describe('install_subtitle · #22 同语言幂等门与时长覆盖度事实', (
     mkdirSync(d, { recursive: true })
     return d
   }
-  function mkTool(videoDir: string, stagedPath: string, durationSec?: number | null) {
+  function mkTool(
+    videoDir: string, stagedPath: string, durationSec?: number | null,
+    probe?: (videoPath: string, fromSec: number) => Promise<{ available: boolean; lastCueSec: number | null }>,
+  ) {
     return makeInstallSubtitleTool({
       stagedFiles: new Map([['h22', stagedPath]]),
       targets: [{ videoFilename: 'Show.S01E01.mkv', outDir: videoDir, durationSec: durationSec ?? null }],
       mediaRoot: join(sandboxDir, 'media'),
+      // #35：默认注入「参照不可用」的桩，避免单测真的 spawn ffmpeg；需要参照的用例自己传桩。
+      probeEmbeddedEnd: probe ?? (async () => ({ available: false, lastCueSec: null })),
     })
   }
   function mkStage(name: string, content: string): string {
@@ -1060,13 +1065,67 @@ describe('install_subtitle · #22 同语言幂等门与时长覆盖度事实', (
     expect(existsSync(join(videoDir, 'Show.S01E01.zh-Hans.srt'))).toBe(false)
   })
 
-  it('正常覆盖（短 23.6 秒）→ 装成功、facts 有值、无 warning 字段', async () => {
+  it('正常覆盖（短 23.6 秒）→ 装成功、facts 有值、无 warning 字段；不触发内嵌字幕探测', async () => {
     const videoDir = videoDirOf()
     const srt = '1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n02:36:11,000 --> 02:36:13,400\nEnd\n'
-    const out = await call(mkTool(videoDir, mkStage('staged22f.srt', srt), 9397))
+    let probed = 0
+    const out = await call(mkTool(videoDir, mkStage('staged22f.srt', srt), 9397, async () => {
+      probed++
+      return { available: false, lastCueSec: null }
+    }))
     expect(out.error).toBeUndefined()
     expect(out.facts).toEqual({ lastCueSec: 9373.4, durationSec: 9397, shortfallSec: 23.6 })
     expect(out.warnings).toBeUndefined()
+    expect(probed).toBe(0)
+  })
+
+  it('#35: 片尾无对白——短 293.1 秒但内嵌字幕也在 2907.9 秒结束 → 放行安装，facts 带参考末句', async () => {
+    const videoDir = videoDirOf()
+    const srt = '1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n00:48:25,542 --> 00:48:27,917\nEnd\n'
+    const calls: Array<{ p: string; from: number }> = []
+    let logged = ''
+    const spy = vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => { logged += a.join(' ') })
+    try {
+      const out = await call(mkTool(videoDir, mkStage('staged22i.srt', srt), 3201, async (p, from) => {
+        calls.push({ p, from })
+        return { available: true, lastCueSec: 2907.9 }
+      }))
+      expect(out.error).toBeUndefined()
+      expect(out.facts).toEqual({
+        lastCueSec: 2907.9, durationSec: 3201, shortfallSec: 293.1, embeddedLastCueSec: 2907.9,
+      })
+      expect(existsSync(out.path!)).toBe(true)
+      expect(calls).toEqual([{ p: join(videoDir, 'Show.S01E01.mkv'), from: 2847.9 }])
+      expect(logged).toContain('duration fact ACCEPT')
+      expect(logged).toContain('embeddedRef=2907.9s')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('#35: 内嵌字幕在候选之后还继续（9373s）→ 仍然拒装、不写文件', async () => {
+    const videoDir = videoDirOf()
+    const srt = '1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n02:31:11,000 --> 02:31:13,080\nEnd\n'
+    const out = await call(mkTool(videoDir, mkStage('staged22j.srt', srt), 9397, async () => ({
+      available: true, lastCueSec: 9373,
+    })))
+    expect(out.error).toMatch(/wrong\/incomplete version/)
+    expect(out.error).toContain('9073.1')
+    expect(out.error).toContain('323.9')
+    expect(out.error).toContain('embedded subtitle continues to 9373s')
+    expect(out.path).toBeUndefined()
+    expect(existsSync(join(videoDir, 'Show.S01E01.zh-Hans.srt'))).toBe(false)
+  })
+
+  it('#35: 参照可用但 fromSec 之后没有任何内嵌 cue（参考更早结束）→ 放行', async () => {
+    const videoDir = videoDirOf()
+    const srt = '1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n00:48:25,542 --> 00:48:27,917\nEnd\n'
+    const out = await call(mkTool(videoDir, mkStage('staged22k.srt', srt), 3201, async () => ({
+      available: true, lastCueSec: null,
+    })))
+    expect(out.error).toBeUndefined()
+    expect(out.facts?.embeddedLastCueSec).toBeNull()
+    expect(existsSync(out.path!)).toBe(true)
   })
 
   it('阈值边界：shortfall=60s 照装，61s 拒装不写盘', async () => {
