@@ -85,3 +85,4 @@ SETTINGS_VISUAL_MOCKUP.md
 TODO.md
 ZIMUKU_VISION_UI_PLAN.md
 src/deployContract.test.ts
+*.tsbuildinfo

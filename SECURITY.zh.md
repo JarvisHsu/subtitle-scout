@@ -4,7 +4,7 @@
 
 ## 报告漏洞
 
-凭据泄露、认证绕过、任意写文件、路径穿越、数据丢失类问题，不要开公开 issue。通过仓库配置的安全联系方式私信维护者，或在 GitHub 提供私密 advisory 时使用 advisory。
+凭据泄露、认证绕过、任意写文件、路径穿越、数据丢失类问题，不要开公开 issue。请通过 GitHub 的**私密漏洞报告**（本仓库已开启）私下提交：打开仓库 **Security** 页 → **Report a vulnerability**，或直接访问 <https://github.com/JarvisHsu/subtitle-scout/security/advisories/new>。
 
 请包含：
 
