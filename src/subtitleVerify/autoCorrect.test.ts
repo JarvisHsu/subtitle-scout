@@ -46,63 +46,82 @@ const singleWindow = (over: Partial<VerifyOutcome> = {}): VerifyOutcome => ({
 })
 
 describe('decideAutoCorrect（#18 自动校正门槛）', () => {
-  it('两窗一致（差 ≤300ms）且最高 r ≥0.50 → eligible（生产实案 S04E04：-3800/-3900 r .46/.54）', () => {
+  it('两窗一致（差 ≤500ms）且最高 r ≥0.45 → eligible（#44 对齐检测门槛；S04E04 -3800/-3900 r .46/.54）', () => {
     const d = decideAutoCorrect(twoWindow())
     expect(d.eligible).toBe(true)
     expect(d.reason).toContain('agree')
-    expect(AUTO_CORRECT_MIN_R_TWO_WINDOWS).toBe(0.5)
-    expect(AUTO_CORRECT_AGREEMENT_MS).toBe(300)
+    expect(AUTO_CORRECT_MIN_R_TWO_WINDOWS).toBe(0.45)
+    expect(AUTO_CORRECT_AGREEMENT_MS).toBe(500)
   })
 
-  it('两窗不一致（差 400ms >300）→ 不 eligible', () => {
+  it('两窗差 400ms（生产实案 658：4.6s/4.2s，r .50/.49）→ eligible（#44 收口灰区）', () => {
+    const o = twoWindow({ offsetMs: -4400, score: 0.499 })
+    o.audio!.windows![0]!.offsetMs = -4600
+    o.audio!.windows![0]!.r = 0.50
+    o.audio!.windows![1]!.offsetMs = -4200
+    o.audio!.windows![1]!.r = 0.49
+    const d = decideAutoCorrect(o)
+    expect(d.eligible).toBe(true)
+    expect(d.reason).toContain('agree')
+  })
+
+  it('两窗不一致（差 600ms >500）→ 不 eligible', () => {
     const o = twoWindow()
-    o.audio!.windows![1]!.offsetMs = -3400
+    o.audio!.windows![1]!.offsetMs = -4400
     const d = decideAutoCorrect(o)
     expect(d.eligible).toBe(false)
     expect(d.reason).toContain('disagree')
   })
 
-  it('两窗一致但最高 r 0.45 不足 → 不 eligible', () => {
+  it('两窗一致但最高 r 0.44 不足 → 不 eligible', () => {
     const o = twoWindow()
-    o.audio!.windows![0]!.r = 0.45
-    o.audio!.windows![1]!.r = 0.45
+    o.audio!.windows![0]!.r = 0.44
+    o.audio!.windows![1]!.r = 0.44
     const d = decideAutoCorrect(o)
     expect(d.eligible).toBe(false)
     expect(d.reason).toContain('two windows agree but r=')
   })
 
-  it('单窗 r ≥0.65 且 prominence ≥0.30 → eligible（生产实案 S05E08 0.658/0.305）', () => {
+  it('单窗 r ≥0.55 且 prominence ≥0.15 → eligible（对齐 audioAlign 单窗强证据门；S05E08 0.658/0.305）', () => {
     const d = decideAutoCorrect(singleWindow())
     expect(d.eligible).toBe(true)
-    expect(AUTO_CORRECT_MIN_R_SINGLE_WINDOW).toBe(0.65)
-    expect(AUTO_CORRECT_MIN_PROM_SINGLE_WINDOW).toBe(0.3)
+    expect(AUTO_CORRECT_MIN_R_SINGLE_WINDOW).toBe(0.55)
+    expect(AUTO_CORRECT_MIN_PROM_SINGLE_WINDOW).toBe(0.15)
   })
 
-  it('单窗 r 不足（0.62）→ 不 eligible（生产实案 S05E10 0.621 → 留人工）', () => {
-    const o = singleWindow({ score: 0.621 })
-    o.audio!.windows![0]!.r = 0.621
-    o.audio!.windows![0]!.prominence = 0.417
+  it('单窗 r 不足（0.50 < 0.55）→ 不 eligible', () => {
+    const o = singleWindow({ score: 0.50 })
+    o.audio!.windows![0]!.r = 0.50
+    o.audio!.windows![0]!.prominence = 0.20
     const d = decideAutoCorrect(o)
     expect(d.eligible).toBe(false)
     expect(d.reason).toContain('single window too weak')
   })
 
-  it('单窗 prominence 不足（0.25）→ 不 eligible', () => {
+  it('单窗 prominence 不足（0.10 < 0.15）→ 不 eligible', () => {
     const o = singleWindow()
-    o.audio!.windows![0]!.prominence = 0.25
+    o.audio!.windows![0]!.prominence = 0.10
     expect(decideAutoCorrect(o).eligible).toBe(false)
   })
 
-  it('|offset| < 500ms → 不 eligible（生产实案 S05E01 +400ms 留人工）', () => {
+  it('|offset| 400ms（生产实案 694）→ eligible（#44 门槛 300ms）', () => {
     const o = twoWindow({ offsetMs: 400 })
+    o.audio!.windows![0]!.offsetMs = 500
+    o.audio!.windows![1]!.offsetMs = 200
     const d = decideAutoCorrect(o)
-    expect(d.eligible).toBe(false)
-    expect(d.reason).toContain('below 500ms')
-    expect(AUTO_CORRECT_MIN_ABS_OFFSET_MS).toBe(500)
+    expect(d.eligible).toBe(true)
+    expect(AUTO_CORRECT_MIN_ABS_OFFSET_MS).toBe(300)
   })
 
-  it('|offset| = 500ms 边界 → eligible', () => {
-    expect(decideAutoCorrect(twoWindow({ offsetMs: -500 })).eligible).toBe(true)
+  it('|offset| < 300ms → 不 eligible（检测侧本就会判 aligned 的噪声区）', () => {
+    const o = twoWindow({ offsetMs: 200 })
+    const d = decideAutoCorrect(o)
+    expect(d.eligible).toBe(false)
+    expect(d.reason).toContain('below 300ms')
+  })
+
+  it('|offset| = 300ms 边界 → eligible', () => {
+    expect(decideAutoCorrect(twoWindow({ offsetMs: -300 })).eligible).toBe(true)
   })
 
   it('非 audio 参考档（sibling / embedded）→ 不 eligible', () => {
@@ -231,13 +250,49 @@ describe('autoCorrectShifted（#18 自动校正执行器）', () => {
     expect(upsert.mock.calls[0]![0].detail).toContain('recheck returned no outcome')
   })
 
-  it('不满足门槛：applied=false，文件/库/校验都不动，并输出一行 skipped 日志（v49）', async () => {
-    const { deps, logs } = mkDeps()
-    const bad = twoWindow({ offsetMs: 400 })
+  it('非 audio 档不满足门槛：applied=false，文件/库/校验都不动，并输出一行 skipped 日志（v49）', async () => {
+    const { deps, logs, upsert } = mkDeps()
+    const bad = twoWindow({ referenceTier: 'sibling' })
     const r = await autoCorrectShifted(deps, input(bad))
     expect(r.applied).toBe(false)
     expect(deps.shift).not.toHaveBeenCalled()
     expect(deps.verify).not.toHaveBeenCalled()
-    expect(logs.some((l) => l.includes('auto-correct: item=ep1 skipped:') && l.includes('400ms'))).toBe(true)
+    expect(upsert).not.toHaveBeenCalled()
+    expect(logs.some((l) => l.includes('auto-correct: item=ep1 skipped:'))).toBe(true)
+  })
+
+  it('#44：低置信 audio shifted（两窗差 600ms）→ 不动文件，记录自动降级为 unverifiable 并留原因', async () => {
+    const { deps, logs, upsert } = mkDeps()
+    const low = twoWindow({ offsetMs: -4100, subtitleHash: 'h1' })
+    low.audio!.windows![0]!.offsetMs = -3800
+    low.audio!.windows![1]!.offsetMs = -4400
+    const r = await autoCorrectShifted(deps, input(low))
+    expect(r.applied).toBe(false)
+    expect(deps.shift).not.toHaveBeenCalled()
+    expect(deps.verify).not.toHaveBeenCalled()
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+      itemId: 'ep1',
+      verdict: 'unverifiable',
+      offsetMs: null,
+      referenceTier: 'audio',
+      subtitlePath: '/m/v.zh-Hans.srt',
+      subtitleHash: 'h1',
+      detail: expect.stringContaining('low-confidence shifted (auto-correct skipped: audio windows disagree'),
+    }))
+    expect(logs.some((l) => l.includes('downgraded to unverifiable'))).toBe(true)
+  })
+
+  it('#44：audio 档缺结构化窗口证据 → 同样降级 unverifiable（不调平移）', async () => {
+    const { deps, logs, upsert } = mkDeps()
+    const noWin = twoWindow()
+    delete noWin.audio
+    const r = await autoCorrectShifted(deps, input(noWin))
+    expect(r.applied).toBe(false)
+    expect(deps.shift).not.toHaveBeenCalled()
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+      verdict: 'unverifiable',
+      detail: expect.stringContaining('no structured audio window evidence'),
+    }))
+    expect(logs.some((l) => l.includes('downgraded to unverifiable'))).toBe(true)
   })
 })

@@ -1727,6 +1727,17 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
       db.exec('ALTER TABLE files ADD COLUMN sub_observe_misses INTEGER')
     }
   },
+  // v51（#44 低置信 shifted 收口，2026-12-26）：自动校正门槛与检测门槛对齐（300ms / 两窗差
+  // ≤500ms 且 r≥0.45 / 单窗 r≥0.55 且 prom≥0.15），并把仍判不了的低置信 audio shifted 自动
+  // 降级为 unverifiable。此前被评估过但未平移（auto_correct_attempted_at 非空）的旧 shifted
+  // 记录需要在升级后重新进入补课队列一次——重置标记，让巡检自动重测并处理（无需人工改库）。
+  (db) => {
+    const exists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'subtitle_verify'")
+      .get()
+    if (!exists) return
+    db.exec("UPDATE subtitle_verify SET auto_correct_attempted_at = NULL WHERE verdict = 'shifted' AND auto_correct_attempted_at IS NOT NULL")
+  },
 ]
 
 /** pre-fold（v9 折叠之前，Jellyfin 时代）老库的结构指纹：series.poster_tag 列存在。
