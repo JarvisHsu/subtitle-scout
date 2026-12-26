@@ -4,7 +4,7 @@
 // 写库门（防幻觉）：agent 报的 tmdbId 必须通过 verifyEvidence 机械核验才落库。
 // 404 终态：getDetails 返回 null → last_error='tmdb-404'，永不重试（spec-gap B2）。
 import type { ScoutDb } from './db.js'
-import { verifyEvidence, titleFromDir, hasSeasonToken, yearsFromFilename, IDENTIFY_GATE_VERSION, type TmdbEvidence } from './identify.js'
+import { verifyEvidence, titleFromDir, hasSeasonToken, yearsFromFilename, movieTitleFromFilename, IDENTIFY_GATE_VERSION, type TmdbEvidence } from './identify.js'
 import { parseFilename } from '../recognition/parseFilename.js'
 import type { IdentifyWorkerDeps, IdentifyReport, WorkDirFacts } from '../agent/identifyWorker.js'
 // #21b：完整留痕进 runs 时复用**同一个** capDetail（不手抄一份截断口径，同 C30 的既有教训）。
@@ -150,6 +150,53 @@ export function listIdentifyQueue(db: ScoutDb, now: number): IdentifyQueueItem[]
       hasSeasonDirs: r.with_season > 0,
     }
   })
+}
+
+/** #45 / C2：已绑定电影行的年份复核（新 gate 版本触发的一次性/增量自动纠错）。
+ *
+ *  以前识别门只拦「新绑定」，已绑定的行永不再核（listIdentifyQueue 只选 work_id IS NULL）：
+ *  `Punisher.War.Zone.2008` 绑着 `tmdb:7220`《The Punisher 2004》、`identify_gate_version=1`
+ *  一直没人管；蜘蛛侠合集两个续集也被整目录绑成 2002 版。这里按当前门（文件名年份 vs 作品年份，
+ *  容差 1 年）逐行复核「gate 版本落后」的电影：不符 → 解绑（work_id=NULL、source=NULL、gate=NULL）
+ *  让它回识别队列按新门重认；相符 → 盖当前 gate 版本戳（此后不再重查）。TV 不在此列
+ *  （单集文件名年份是播出年，与首播年可差多年）。
+ *
+ *  纯 DB 操作、不调 TMDB；启动/巡检阶段 2 调用，幂等（已盖章的不再处理）。 */
+export function reverifyBoundMovieYears(
+  db: ScoutDb, now: number, log?: (m: string) => void,
+): { unbound: number; stamped: number } {
+  const rows = db.prepare(`
+    SELECT f.id AS file_id, f.filename, f.work_id AS work_id,
+           f.identify_gate_version AS gv, w.year AS work_year, w.title AS work_title
+      FROM files f JOIN works w ON w.id = f.work_id
+     WHERE w.media_type = 'movie'
+       AND (f.identify_gate_version IS NULL OR f.identify_gate_version < ?)
+  `).all(IDENTIFY_GATE_VERSION) as Array<{
+    file_id: number; filename: string; work_id: string; gv: number | null;
+    work_year: number | null; work_title: string
+  }>
+  let unbound = 0
+  let stamped = 0
+  const unbind = db.prepare(
+    `UPDATE files SET work_id = NULL, work_id_source = NULL, identify_gate_version = NULL,
+            attempt = 0, next_retry_at = NULL, last_error = NULL, updated_at = ? WHERE id = ?`,
+  )
+  const stamp = db.prepare(`UPDATE files SET identify_gate_version = ?, updated_at = ? WHERE id = ?`)
+  for (const r of rows) {
+    const years = yearsFromFilename(r.filename)
+    if (years.length > 0 && r.work_year !== null && !years.some((y) => Math.abs(y - r.work_year!) <= 1)) {
+      unbind.run(now, r.file_id)
+      unbound++
+      log?.(`绑定复核: 解绑 ${r.filename}（文件名年份 ${years.join('/')} ≠ 《${r.work_title}》${r.work_year}）`)
+    } else {
+      stamp.run(IDENTIFY_GATE_VERSION, now, r.file_id)
+      stamped++
+    }
+  }
+  if (rows.length > 0) {
+    log?.(`绑定复核: 检查 ${rows.length} 条旧电影绑定 → 解绑 ${unbound} 条重认 / 盖章 ${stamped} 条`)
+  }
+  return { unbound, stamped }
 }
 
 export function buildFacts(db: ScoutDb, item: IdentifyQueueItem): WorkDirFacts {
@@ -401,6 +448,83 @@ export async function runIdentifyWorkDir(
     })
     const written = tx()
     return { ok: true as const, written }
+  }
+
+  // #45：电影机械识别快速路（单电影文件 / 多电影合集逐文件绑定）——不靠 LLM 一把认整目录。
+  // 只处理「季度集号皆空 + 文件名能机械抽出片名和年份」的未绑定文件；每个文件单独查
+  // TMDB movie 搜索 → 详情 → 证据门（单文件 scoped facts：自己那一年、自己那个片名）→ writeIdentified。
+  // 只要绑成至少一个就返回，不让下游 LLM 再拿整目录 facts 把所有文件覆写成同一个作品；
+  // 一个都没绑成才落回既有 LLM 路径（既有行为与测试完全不变）。
+  const unboundMovieFiles = deps.db.prepare(
+    `SELECT filename, season, episode FROM files WHERE work_dir = ? AND work_id IS NULL ORDER BY filename`,
+  ).all(facts.workDir) as Array<{ filename: string; season: number | null; episode: number | null }>
+  if (unboundMovieFiles.length > 0) {
+    const mechanicalTargets = unboundMovieFiles
+      .filter((f) => f.season === null && f.episode === null)
+      .map((f) => ({ filename: f.filename, ...movieTitleFromFilename(f.filename) }))
+      .filter((x): x is { filename: string; title: string; year: number } => x.title !== null && x.year !== null)
+    if (mechanicalTargets.length > 0) {
+      const bound: Array<{ filename: string; tmdbId: string; title: string }> = []
+      for (const target of mechanicalTargets) {
+        let hits: Array<{ id: number; title: string; year: number | null }> = []
+        try {
+          hits = await deps.worker.tmdb.search('movie', target.title, target.year)
+        } catch { hits = [] }
+        for (const hit of hits.slice(0, 5)) {
+          let details: Awaited<ReturnType<IdentifyWorkerDeps['tmdb']['getDetails']>> = null
+          try { details = await deps.worker.tmdb.getDetails('movie', String(hit.id)) } catch { details = null }
+          if (!details) continue
+          const evidence: TmdbEvidence = {
+            id: String(details.id),
+            title: details.title,
+            originalTitle: details.originalTitle ?? null,
+            year: details.year,
+            mediaType: 'movie',
+            altTitles: details.altTitles ?? [],
+          }
+          const scopedFacts = {
+            dirName: facts.dirName,
+            fileCount: 1,
+            seasons: [] as number[],
+            hasSeasonDirs: false,
+            fileTitles: [target.title],
+            looseFileTitles: [target.title],
+            fileYears: [target.year],
+            dirHasSeasonToken: false,
+          }
+          const check = verifyEvidence(evidence, scopedFacts, target.title, details.chineseTitles ?? [])
+          if (!check.ok) continue
+          const wr = await writeIdentified({
+            tmdbId: String(details.id),
+            isTv: false,
+            title: details.title,
+            files: [{ filename: target.filename, season: null, episode: null }],
+          })
+          if (wr.ok) {
+            bound.push({ filename: target.filename, tmdbId: `tmdb:${details.id}`, title: details.title })
+            console.error(
+              `[identify-scheduler] mechanical movie bind: ${target.filename} (${target.title} ${target.year}) ` +
+              `-> tmdb:${details.id} ${details.title} (${details.year ?? '?'})`,
+            )
+            break
+          }
+        }
+      }
+      if (bound.length > 0) {
+        if (bound.length < mechanicalTargets.length) {
+          const failed = mechanicalTargets.filter((t) => !bound.some((b) => b.filename === t.filename))
+          console.error(
+            `[identify-scheduler] mechanical movie bind partial for ${facts.workDir}: ` +
+            `bound ${bound.length}/${mechanicalTargets.length}, left: ${failed.map((f) => f.filename).join(', ')}`,
+          )
+        }
+        return {
+          tmdbId: bound[0]!.tmdbId.replace(/^tmdb:/, ''),
+          title: bound[0]!.title,
+          reason: `mechanical movie bind (${bound.length}/${mechanicalTargets.length})`,
+        }
+      }
+    }
   }
 
   let report: IdentifyReport
