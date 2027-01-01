@@ -44,6 +44,9 @@ describe('SubtitleVerifyRepo', () => {
         checked_at: 1000,
         detail: 'ref=embedded: track 0 (500 cues)',
         auto_correct_attempted_at: null,
+        reason: null,
+        unverifiable_streak: 0,
+        recheck_at: null,
       })
     })
 
@@ -296,6 +299,76 @@ describe('SubtitleVerifyRepo', () => {
         checked_at: 9000,
         auto_correct_attempted_at: null,
       })
+    })
+  })
+
+  // #52（C5 收口）：unverifiable 写入时算好复检排期（recheck_at）与连续计数（streak）。
+  describe('#52 unverifiable 复检排期与终态', () => {
+    const DAY = 24 * 3_600_000
+    const T0 = 1_000_000_000_000
+    const unv = (over: Record<string, unknown> = {}) => ({
+      itemId: 'tmdb:200/s1e1',
+      verdict: 'unverifiable' as const,
+      subtitlePath: '/m/e1.zh-Hans.srt',
+      subtitleHash: 'hash-u',
+      checkedAt: T0,
+      reason: 'no_reference' as const,
+      ...over,
+    })
+
+    it('确定性原因（audio_budget）写入即终态：recheck_at 为 null、streak=1', () => {
+      repo.upsertVerifyResult(unv({ reason: 'audio_budget', detail: 'no reference source; audio: skipped: window ~230MB > budget 192MB' }))
+      expect(repo.getVerifyResult('tmdb:200/s1e1')).toMatchObject({
+        verdict: 'unverifiable',
+        reason: 'audio_budget',
+        recheck_at: null,
+        unverifiable_streak: 1,
+      })
+    })
+
+    it('环境型原因（no_reference）第 1 次写入排到 checkedAt + 7 天', () => {
+      repo.upsertVerifyResult(unv())
+      expect(repo.getVerifyResult('tmdb:200/s1e1')?.recheck_at).toBe(T0 + 7 * DAY)
+    })
+
+    it('环境型原因连续写入：第 3 次超过上限 → 收口为终态', () => {
+      repo.upsertVerifyResult(unv({ checkedAt: T0 }))
+      repo.upsertVerifyResult(unv({ checkedAt: T0 + 7 * DAY }))
+      expect(repo.getVerifyResult('tmdb:200/s1e1')).toMatchObject({
+        unverifiable_streak: 2, recheck_at: T0 + 14 * DAY,
+      })
+      repo.upsertVerifyResult(unv({ checkedAt: T0 + 14 * DAY }))
+      expect(repo.getVerifyResult('tmdb:200/s1e1')).toMatchObject({
+        unverifiable_streak: 3, recheck_at: null,
+      })
+    })
+
+    it('换过字幕（哈希变了）→ streak 重置为 1 并重新排期（终态也重新开案）', () => {
+      repo.upsertVerifyResult(unv({ reason: 'audio_budget' }))
+      expect(repo.getVerifyResult('tmdb:200/s1e1')?.recheck_at).toBeNull()
+      repo.upsertVerifyResult(unv({ checkedAt: T0 + DAY, subtitleHash: 'hash-u2' }))
+      expect(repo.getVerifyResult('tmdb:200/s1e1')).toMatchObject({
+        unverifiable_streak: 1,
+        recheck_at: T0 + DAY + 7 * DAY,
+      })
+    })
+
+    it('aligned/shifted 写入清空 reason / streak / recheck_at', () => {
+      repo.upsertVerifyResult(unv())
+      repo.upsertVerifyResult({ ...shifted, itemId: 'tmdb:200/s1e1' })
+      expect(repo.getVerifyResult('tmdb:200/s1e1')).toMatchObject({
+        verdict: 'shifted', reason: null, unverifiable_streak: 0, recheck_at: null,
+      })
+    })
+
+    it('needsRecheck：到期 true / 未到期 false / 终态 false / 终态但哈希变了仍 true', () => {
+      repo.upsertVerifyResult(unv({ checkedAt: T0 }))
+      expect(repo.needsRecheck('tmdb:200/s1e1', '/m/e1.zh-Hans.srt', 'hash-u', T0 + 7 * DAY - 1)).toBe(false)
+      expect(repo.needsRecheck('tmdb:200/s1e1', '/m/e1.zh-Hans.srt', 'hash-u', T0 + 7 * DAY)).toBe(true)
+      // 终态（audio_weak）
+      repo.upsertVerifyResult(unv({ itemId: 'tmdb:200/s1e2', reason: 'audio_weak' }))
+      expect(repo.needsRecheck('tmdb:200/s1e2', '/m/e1.zh-Hans.srt', 'hash-u', T0 + 99 * DAY)).toBe(false)
+      expect(repo.needsRecheck('tmdb:200/s1e2', '/m/e1.zh-Hans.srt', 'hash-new', T0 + 1)).toBe(true)
     })
   })
 })

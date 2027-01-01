@@ -452,6 +452,20 @@ export interface AudioAlignFinding {
   windows: AudioWindowEvidence[]
 }
 
+/**
+ * #52（C5 收口）：音频兜底「给不出结论」的结构化原因码。
+ *
+ * 以前失败原因只进日志（`onNote`），DB 的 detail 只剩一句 `no reference source`，分不清
+ * 「没有参考源」还是「被预算/解码挡住」，也就无法给复检定终态策略。现在每条 `return null`
+ * 的路径都调 `onFailure(reason)`，由上层写进 `subtitle_verify.reason`。
+ */
+export type AudioAlignFailureReason =
+  | 'audio_no_window' // 没有对话密集窗口（覆盖度/cue 数不够）
+  | 'audio_budget' // 单窗估算字节超过 maxWindowBytes（默认 192MiB）
+  | 'audio_decode' // 窗口解码失败/超时（重码流常见）
+  | 'audio_total_budget' // 音频档总墙钟预算耗尽（环境型，可下轮再试）
+  | 'audio_weak' // 窗口证据不足（相关系数/突出度不够，或窗口间偏移不一致）
+
 export interface FindAudioOffsetOpts {
   /** 文件字节数 + 时长（秒）：两者都给且有效时启用窗口字节预算（AUDIO_MAX_WINDOW_BYTES）。 */
   sizeBytes?: number | null
@@ -471,6 +485,8 @@ export interface FindAudioOffsetOpts {
   decode?: (videoPath: string, startSec: number, durSec: number) => Promise<Buffer | null>
   /** 内部诊断回调（日志）。 */
   onNote?: (msg: string) => void
+  /** #52：给不出结论（返回 null）时回调结构化原因码；有 finding 时不回调。 */
+  onFailure?: (reason: AudioAlignFailureReason) => void
 }
 
 interface WindowMeasurement {
@@ -502,6 +518,11 @@ export async function findAudioOffset(
   const agreementMs = opts.agreementMs ?? AUDIO_AGREEMENT_MS
   const decode = opts.decode ?? ((p: string, s: number, d: number) => decodeAudioWindow(p, s, d))
   const note = opts.onNote ?? (() => {})
+  /** #52：每条「给不出结论」的返回都带原因码（onFailure 可选，不影响既有调用方）。 */
+  const fail = (reason: AudioAlignFailureReason): null => {
+    opts.onFailure?.(reason)
+    return null
+  }
   const maxShiftBins = Math.max(1, Math.round(padMs / BIN_MS))
   const totalBudgetMs = opts.totalBudgetMs ?? AUDIO_TOTAL_BUDGET_MS
   const startedAt = Date.now()
@@ -509,7 +530,7 @@ export async function findAudioOffset(
   const windows = pickDialogueWindows(ours, { windowMs, maxWindows })
   if (windows.length === 0) {
     note('no dialogue-dense window (coverage/cue thresholds not met)')
-    return null
+    return fail('audio_no_window')
   }
 
   // 字节预算守卫：见 AUDIO_MAX_WINDOW_BYTES 的实测。两条元数据缺任一 → 不算，放行（由超时兜底）。
@@ -523,11 +544,14 @@ export async function findAudioOffset(
     const estWindowBytes = (sizeBytes / durationSec) * ((windowMs + 2 * padMs) / 1000)
     if (estWindowBytes > maxWindowBytes) {
       note(`skipped: window ~${Math.round(estWindowBytes / 1048576)}MB > budget ${Math.round(maxWindowBytes / 1048576)}MB`)
-      return null
+      return fail('audio_budget')
     }
   }
 
   const measurements: WindowMeasurement[] = []
+  // #52：停止开新窗的原因（decode=解码失败/超时，budget=总墙钟预算耗尽），只用于给最终
+  // 「没有可靠窗」配原因码；有可靠窗时走下面的既有门槛，不看这里。
+  let stopReason: 'decode' | 'budget' | null = null
   for (const w of windows) {
     const absStartMs = w.startMs - padMs
     if (absStartMs < 0) continue // 片头太近、补不出左侧 pad → 这条窗不测（选窗已避开 12% 片头，罕见）
@@ -535,6 +559,7 @@ export async function findAudioOffset(
     // 连已测窗口的结论也落不了库）。第一条窗天然无条件被开工（elapsed≈0）。
     if (Date.now() - startedAt > totalBudgetMs) {
       note(`window budget ${totalBudgetMs}ms exhausted before ${Math.round(w.startMs / 1000)}s`)
+      stopReason = 'budget'
       break
     }
     const totalMs = windowMs + 2 * padMs
@@ -545,6 +570,7 @@ export async function findAudioOffset(
       // unverifiable。失败几乎总是整文件的（重码流读不动），第二窗不会变好。
       // 若此前已有可靠窗口（如第二窗失败、首窗有效），下面仍按既有单窗门槛出结论。
       note(`window@${Math.round(w.startMs / 1000)}s: decode failed/timeout — aborting further windows`)
+      stopReason = 'decode'
       break
     }
     const env = buildEnvelopeDbfs(pcm)
@@ -571,7 +597,9 @@ export async function findAudioOffset(
 
   if (reliable.length === 0) {
     note(`no reliable window (${diag || 'no measurement'})`)
-    return null
+    return fail(
+      stopReason === 'decode' ? 'audio_decode' : stopReason === 'budget' ? 'audio_total_budget' : 'audio_weak',
+    )
   }
 
   const evidenceWindows: AudioWindowEvidence[] = reliable.map((m) => ({
@@ -585,7 +613,7 @@ export async function findAudioOffset(
     const m = reliable[0]!
     if (m.r < strongR || m.prominence < strongProm) {
       note(`single reliable window too weak for a finding (r=${m.r.toFixed(3)}, prom=${m.prominence.toFixed(3)}): ${diag}`)
-      return null
+      return fail('audio_weak')
     }
     return {
       offsetMs: m.offsetMs,
@@ -599,7 +627,7 @@ export async function findAudioOffset(
   const offsets = reliable.map((m) => m.offsetMs).sort((a, b) => a - b)
   if (offsets[offsets.length - 1]! - offsets[0]! > agreementMs) {
     note(`reliable windows disagree (${offsets.join('/')}ms) — not a constant shift: ${diag}`)
-    return null
+    return fail('audio_weak')
   }
   const mid = Math.floor(offsets.length / 2)
   const consensus = offsets.length % 2 === 1

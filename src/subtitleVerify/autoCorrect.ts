@@ -197,6 +197,8 @@ export async function autoCorrectShifted(
           subtitleHash: hash,
           checkedAt: deps.now(),
           detail: `low-confidence shifted (auto-correct skipped: ${decision.reason}); ${outcome.detail}`,
+          // #52：低置信降级是确定性终态（再跑音频仍会判低置信），不再进入 7 天周期复检。
+          reason: 'low_confidence_shifted',
         })
         deps.log(`auto-correct: item=${itemId} downgraded to unverifiable: ${decision.reason}`)
       } catch (e) {
@@ -260,6 +262,8 @@ export async function autoCorrectShifted(
       subtitleHash: hash,
       checkedAt: deps.now(),
       detail: `auto-correct applied offset=${offsetMs}ms; recheck failed: ${reason}`,
+      // #52：重检失败是环境型原因——按 unverifiable 排期 7 天后由巡检自动再验。
+      reason: 'recheck_failed',
     })
   } catch (e) {
     deps.log(`auto-correct: item=${itemId} fallback record failed: ${String(e)}`)

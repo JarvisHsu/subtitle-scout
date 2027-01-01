@@ -32,7 +32,27 @@ import {
   hashSubtitleContent as defaultHashSubtitleContent,
 } from './subtitleSpans.js'
 import type { SubtitleVerdict, SubtitleVerifyRepo } from '../v2/subtitleVerifyRepo.js'
-import type { AudioAlignFinding, AudioWindowEvidence } from './audioAlign.js'
+import type { AudioAlignFailureReason, AudioAlignFinding, AudioWindowEvidence } from './audioAlign.js'
+
+/**
+ * #52（C5 收口）：`unverifiable` 的机器可读原因码。
+ *
+ * 写进 `subtitle_verify.reason`，供复检策略决定「终态」还是「排期再试」，也供审计按原因
+ * 分组（区分「无参考源」与「预算不够 / 证据不足 / 解码超时」）。`aligned`/`shifted` 不带。
+ */
+export type UnverifiableReason =
+  | 'no_cues' // 字幕可读但解析不出 cue（内容确定性）
+  | 'low_score' // 有参考源但分数低于可信门（确定性）
+  | 'different_cut' // 偏移显著但分数不足判 shifted（多为不同版本/剪辑，确定性）
+  | 'audio_budget' // 音频兜底单窗估算字节超预算（默认 192MiB；确定性）
+  | 'audio_no_window' // 没有对话密集窗口（确定性）
+  | 'audio_weak' // 音频窗口证据不足或窗口间不一致（确定性）
+  | 'audio_decode' // 音频窗口解码失败/超时（确定性）
+  | 'audio_total_budget' // 音频档总墙钟预算耗尽（环境型）
+  | 'audio_error' // 音频兜底抛错或未给原因（环境型）
+  | 'no_reference' // 无参考源且未尝试音频档（环境型：同目录可能多出字幕）
+  | 'low_confidence_shifted' // 低置信 audio shifted 自动降级（终态，见 autoCorrect）
+  | 'recheck_failed' // 自动校正平移后重检失败兜底（环境型，7 天后自动再验）
 
 /**
  * 判"红"所需的最小偏移量。低于此值即便分数很高也判 aligned（绿、沉默）。
@@ -72,6 +92,8 @@ export interface VerifyOutcome {
   referenceTier: string | null
   /** 内部诊断字符串（单行，便于原样塞进结构化痕迹字段）。 */
   detail: string
+  /** #52：unverifiable 的机器可读原因码；aligned/shifted 不出现。 */
+  reason?: UnverifiableReason | null
   /** 内容哈希，落库供日后判"字幕变了需重检"。算不出为 null。 */
   subtitleHash: string | null
   /** #18：音频档的可靠窗口证据（仅音频档产出结论时带，不落库——同轮内存里供自动校正
@@ -104,8 +126,15 @@ export interface VerifySubtitleOpts {
    *
    * 返回 null = 没有可靠结论（如窗口无对话密度、字节超预算、相关系数不够）→ 调用方仍判
    * `unverifiable`，不假装验过。
+   *
+   * #52：第三个参数 `onFailure(reason, detail?)` 用于把「为什么给不出结论」带回来（进
+   * detail 与 reason 列）；旧的 2 参实现仍兼容（不回调即按 `audio_error` 处理）。
    */
-  findAudioOffset?: (videoPath: string, ours: readonly SpeechSpan[]) => Promise<AudioAlignFinding | null>
+  findAudioOffset?: (
+    videoPath: string,
+    ours: readonly SpeechSpan[],
+    onFailure?: (reason: AudioAlignFailureReason, detail?: string) => void,
+  ) => Promise<AudioAlignFinding | null>
   /**
    * v49（旧 shifted 自动校正补课）：**只有 `verifyAndRecord` 读它**——为 true 时跳过
    * `repo.needsRecheck` 的「路径/哈希未变则无需重检」跳过判据，强制重新测量并落新结论。
@@ -116,9 +145,15 @@ export interface VerifySubtitleOpts {
 }
 
 /** 无法验证的统一构造口。**三个内部字段一律清空**（除已知的 tier/hash）：
- *  "没能验证"的行上挂着一个偏移量或分数会自相矛盾，也会诱使 UI 层把它读出来渲染。 */
-function unverifiable(detail: string, subtitleHash: string | null, referenceTier: string | null = null): VerifyOutcome {
-  return { verdict: 'unverifiable', offsetMs: null, score: null, referenceTier, detail, subtitleHash }
+ *  "没能验证"的行上挂着一个偏移量或分数会自相矛盾，也会诱使 UI 层把它读出来渲染。
+ *  #52：`reason` 是机器可读原因码（复检策略与审计按它分类）；缺省 null 仅兼容旧调用。 */
+function unverifiable(
+  detail: string,
+  subtitleHash: string | null,
+  referenceTier: string | null = null,
+  reason: UnverifiableReason | null = null,
+): VerifyOutcome {
+  return { verdict: 'unverifiable', offsetMs: null, score: null, referenceTier, detail, reason, subtitleHash }
 }
 
 /**
@@ -185,7 +220,7 @@ export async function verifySubtitleAlignment(
     throw new Error(`our subtitle unreadable [${ourLoaded.code}] (retryable): ${subtitlePath}`)
   }
   if (ourLoaded.kind === 'no-cues') {
-    return unverifiable('our subtitle has no cues (text parsed, 0 speech spans)', subtitleHash)
+    return unverifiable('our subtitle has no cues (text parsed, 0 speech spans)', subtitleHash, null, 'no_cues')
   }
   const ourSpans = ourLoaded.spans
 
@@ -193,10 +228,20 @@ export async function verifySubtitleAlignment(
   // 无参考源 → 先看有没有注入音频能量窗口兜底（#5：云盘部署的常态——没有第二份字幕、
   // 内嵌轨又读不起）。它自己内部会把"没把握"折成 null，返回 null 时仍落下面的诚实 unverifiable。
   if (reference === null) {
+    // #52：音频兜底给不出结论时的结构化原因（回调里写入；holder 对象避免闭包赋值被 TS 窄化）。
+    const audioOutcome: { reason: AudioAlignFailureReason | null; detail: string | null } = {
+      reason: null,
+      detail: null,
+    }
+    let audioAttempted = false
     if (opts?.findAudioOffset) {
+      audioAttempted = true
       let audio: AudioAlignFinding | null = null
       try {
-        audio = await opts.findAudioOffset(videoPath, ourSpans)
+        audio = await opts.findAudioOffset(videoPath, ourSpans, (reason, detail) => {
+          audioOutcome.reason = reason
+          audioOutcome.detail = detail ?? null
+        })
       } catch {
         // 增益路径：音频兜底炸了不该把整条检测变成 "failed"（那会让 sweep 当媒体链路故障处理）。
         audio = null
@@ -230,7 +275,23 @@ export async function verifySubtitleAlignment(
     }
     // 无参考源 → 诚实判"无法验证"（UI 显示绿色，不是黄色：我们没发现问题，
     // 不等于我们发现了问题）。铁律②：这是最常见的一档，绝不能演化成警告色。
-    return unverifiable('no reference source', subtitleHash)
+    // #52：音频档试过且给出结构化原因 → detail 写明原因（`audio: ...`）、tier 记 audio；
+    // 这样「预算跳过 / 证据不足 / 解码超时」与「根本没试音频档」在 DB 与审计里可区分。
+    if (audioAttempted && audioOutcome.reason !== null) {
+      const why = audioOutcome.detail ?? audioOutcome.reason
+      return unverifiable(
+        `no reference source; audio: ${why}`,
+        subtitleHash,
+        'audio',
+        audioOutcome.reason,
+      )
+    }
+    if (audioAttempted) {
+      // 试过音频档但没有结构化原因（抛错被 catch / 注入的兜底只返回 null）：按环境型记，
+      // 7 天后由巡检自动再验（不假装是"没参考源"）。
+      return unverifiable('no reference source', subtitleHash, null, 'audio_error')
+    }
+    return unverifiable('no reference source', subtitleHash, null, 'no_reference')
   }
 
   const { offsetMs, score } = detect(reference.spans, ourSpans)
@@ -253,6 +314,7 @@ export async function verifySubtitleAlignment(
       `${base}; score below confident threshold (score=${score.toFixed(3)}, need >=${CONFIDENT_THRESHOLD})`,
       subtitleHash,
       reference.tier,
+      'low_score',
     )
   }
 
@@ -278,6 +340,7 @@ export async function verifySubtitleAlignment(
       ` ${SHIFT_CONFIDENT_THRESHOLD} — 多半是参考源来自不同发布版本/剪辑（时间轴会漂移），不是本片的恒定偏移`,
       subtitleHash,
       reference.tier,
+      'different_cut',
     )
   }
 
@@ -333,6 +396,7 @@ export async function verifyAndRecord(
     subtitleHash: outcome.subtitleHash,
     checkedAt: now,
     detail: outcome.detail,
+    reason: outcome.reason ?? null,
   })
 
   return outcome
