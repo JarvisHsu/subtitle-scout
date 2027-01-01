@@ -22,6 +22,7 @@ import { ZIMUKU_BASE } from '../adapters/providers/zimuku.js'
 import { detectChallenge } from '../adapters/providers/yunsuo.js'
 import { SOURCE_REGISTRY, type SourceLanguages } from '../core/sourceRegistry.js'
 import { makeModel } from '../agent/llm.js'
+import { APP_USER_AGENT } from '../version.js'
 import { QUOTA_STATE_PREFIX } from '../cli/quotaState.js'
 import { join } from 'node:path'
 
@@ -407,7 +408,7 @@ function defaultProbe(
       const apiKey = cred('OPENSUBTITLES_API_KEY')
       if (!apiKey) return () => notConfigured
       const os = new OpenSubtitlesClient({
-        apiKey, appUserAgent: 'subtitlescout v0.2.0',
+        apiKey, appUserAgent: APP_USER_AGENT,
         username: cred('OPENSUBTITLES_USERNAME') ?? undefined,
         password: cred('OPENSUBTITLES_PASSWORD') ?? undefined,
       })

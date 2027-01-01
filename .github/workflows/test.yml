@@ -36,6 +36,8 @@ jobs:
       - run: npm ci
       - run: npm ci
         working-directory: web
+      # 版本元数据门禁（#53/#55）：PR 时先挡一道，不用等到打 tag 才发现 lock 漂移。
+      - run: node scripts/check-version.mjs
       - run: npx tsc --noEmit
         working-directory: web
       - run: npx vitest run

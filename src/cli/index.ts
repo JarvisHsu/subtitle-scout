@@ -17,6 +17,7 @@ import { startDashboard } from '../dashboard/server.js'
 import { ScoutEventBus } from '../core/scoutEvents.js'
 import { AuthService } from '../dashboard/auth.js'
 import { makeModel } from '../agent/llm.js'
+import { APP_USER_AGENT } from '../version.js'
 import { cmdTranslateItem, tryAutoTranslateCfg, makeDaemonTranslateRunItem } from './translateItemCommand.js'
 import { makeRealFetchSourceSub } from './fetchSourceSub.js'
 import {
@@ -898,7 +899,7 @@ async function cmdDoctor() {
     results.push(await checkOpenSubtitles(null))
   } else {
     const os = new OpenSubtitlesClient({
-      apiKey: osKey, appUserAgent: 'subtitlescout v0.2.0',
+      apiKey: osKey, appUserAgent: APP_USER_AGENT,
       username: cfg.secret('OPENSUBTITLES_USERNAME').value ?? undefined, password: cfg.secret('OPENSUBTITLES_PASSWORD').value ?? undefined,
     })
     // The Matrix：配额免费的探测目标，只验证 key/网络，不耗下载配额

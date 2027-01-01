@@ -18,6 +18,7 @@ import { makeJimakuAdapter } from './fetch/jimakuAdapter.js'
 import { makeR3subAdapter } from './fetch/r3subAdapter.js'
 import { makeSubdlAdapter } from './fetch/subdlAdapter.js'
 import { makeModel } from '../agent/llm.js'
+import { APP_USER_AGENT } from '../version.js'
 import { makeCaptchaSolver } from './captchaSolver.js'
 import type { AdapterConfigResolver } from '../v2/secrets.js'
 
@@ -54,7 +55,7 @@ export async function buildAdapters(
   if (opensubtitlesApiKey) {
     const client = new OpenSubtitlesClient({
       apiKey: opensubtitlesApiKey,
-      appUserAgent: 'subtitlescout v0.2.0',
+      appUserAgent: APP_USER_AGENT,
       username: cfg.secret('OPENSUBTITLES_USERNAME').value ?? undefined,
       password: cfg.secret('OPENSUBTITLES_PASSWORD').value ?? undefined,
       onApiCall: r => emit({ event: 'api_call', provider: 'opensubtitles', ...r }),
