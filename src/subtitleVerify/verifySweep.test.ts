@@ -7,6 +7,8 @@ import {
   selectVerifyCandidatesFromFiles,
   shouldRunVerifySweep,
   VERIFY_RECHECK_UNVERIFIABLE_MS,
+  VERIFY_AUDIO_BUDGET_META_KEY,
+  reopenBudgetTerminalIfChanged,
   runVerifySweep,
   VERIFY_SWEEP_MAX_ITEMS,
   VERIFY_SWEEP_BUDGET_MS,
@@ -246,9 +248,13 @@ describe('verifySweep', () => {
     // 它只表示"当时找不到参考源"，不含任何同步信息；而候选查询原来 `LEFT JOIN … IS NULL`
     // 会把有行的条目一律排除 ⇒ 第一轮把一批文件写成 unverifiable 后就永不再检，
     // 界面显示"检查过、没问题"——比没检查更坏。
-    const seedVerify = (id: number, verdict: string, checkedAt: number): void => {
-      db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, score, reference_tier, subtitle_path, subtitle_hash, checked_at, detail) VALUES (?,?,?,?,?,?,?,?)`)
-        .run(String(id), verdict, 0.5, 'sibling', '/m/x.zh-Hans.srt', 'h', checkedAt, 'seeded')
+    const seedVerify = (id: number, verdict: string, checkedAt: number, opts: { reason?: string | null; recheckAt?: number | null } = {}): void => {
+      // #52：unverifiable 候选由 recheck_at 决定（NULL=终态）；缺省给种子行按 7 天冷却排期。
+      const recheckAt = verdict === 'unverifiable'
+        ? (opts.recheckAt === undefined ? checkedAt + VERIFY_RECHECK_UNVERIFIABLE_MS : opts.recheckAt)
+        : null
+      db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, score, reference_tier, subtitle_path, subtitle_hash, checked_at, detail, reason, recheck_at) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+        .run(String(id), verdict, 0.5, 'sibling', '/m/x.zh-Hans.srt', 'h', checkedAt, 'seeded', opts.reason ?? null, recheckAt)
     }
     const NOW = 1_000_000_000_000
 
@@ -272,6 +278,22 @@ describe('verifySweep', () => {
       seedVerify(a, 'aligned', old)
       seedVerify(s, 'shifted', old)
       expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW)).toEqual([])
+    })
+
+    // ── #52：终态（recheck_at 为空）不再被巡检选中 ────────────────────────────
+    it('#52：终态 unverifiable（recheck_at 为空，如 audio_budget）即使很旧也不选', () => {
+      const id = seedFile('/m/t1.mkv', 'covered', '["zh-Hans"]')
+      seedVerify(id, 'unverifiable', NOW - VERIFY_RECHECK_UNVERIFIABLE_MS * 10, { reason: 'audio_budget', recheckAt: null })
+      expect(selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW)).toEqual([])
+    })
+
+    it('#52：未到期（recheck_at > now）不选，到期（<= now）选中', () => {
+      const notDue = seedFile('/m/t2.mkv', 'covered', '["zh-Hans"]')
+      const due = seedFile('/m/t3.mkv', 'covered', '["zh-Hans"]')
+      seedVerify(notDue, 'unverifiable', NOW - 1000, { reason: 'no_reference', recheckAt: NOW + 1000 })
+      seedVerify(due, 'unverifiable', NOW - VERIFY_RECHECK_UNVERIFIABLE_MS - 1, { reason: 'no_reference', recheckAt: NOW - 1 })
+      const got = selectVerifyCandidatesFromFiles(db, 10, resolveSidecar, NOW)
+      expect(got.map((c) => c.videoPath)).toEqual(['/m/t3.mkv'])
     })
 
     // ── v49：旧 shifted 自动校正补课候选（只在 repairStaleShifted=true 时生效）────────
@@ -725,5 +747,59 @@ describe('runVerifySweep：onVerified 后处理钩子（#18）', () => {
     expect(r1.checked).toBe(1)
     expect(seen[0]!.force).toBe(true)
     expect(logs.some((l) => l.includes('复核旧 shifted 结论') && l.includes('item=1'))).toBe(true)
+  })
+})
+
+// #52：部署音频窗口预算变化时自动重开 audio_budget 终态行（预算没变不动；首次只写基线）。
+describe('#52 reopenBudgetTerminalIfChanged', () => {
+  const MB = 1024 * 1024
+  const NOW = 1_000_000_000_000
+  let db: ScoutDb
+
+  beforeEach(() => {
+    db = openDb(':memory:')
+  })
+
+  const seedRow = (id: string, reason: string | null, recheckAt: number | null, verdict = 'unverifiable'): void => {
+    db.prepare(
+      `INSERT INTO subtitle_verify (item_id, verdict, subtitle_path, checked_at, reason, recheck_at)
+       VALUES (?,?,?,?,?,?)`,
+    ).run(id, verdict, '/m/x.srt', NOW - 1000, reason, recheckAt)
+  }
+
+  it('首次（meta 无记录）只写基线、不重开任何行', () => {
+    seedRow('1', 'audio_budget', null)
+    expect(reopenBudgetTerminalIfChanged(db, 192 * MB, NOW)).toBe(0)
+    const meta = db.prepare('SELECT value FROM meta WHERE key = ?').get(VERIFY_AUDIO_BUDGET_META_KEY) as { value: string }
+    expect(Number(meta.value)).toBe(192 * MB)
+    expect(db.prepare("SELECT recheck_at FROM subtitle_verify WHERE item_id='1'").get()).toEqual({ recheck_at: null })
+  })
+
+  it('预算未变 → 不重开；预算变大 → 只重开 audio_budget 终态行，其它原因/已排期/非终态不动', () => {
+    reopenBudgetTerminalIfChanged(db, 192 * MB, NOW) // 基线
+    seedRow('1', 'audio_budget', null)
+    seedRow('2', 'audio_budget', NOW - 5) // 已排期（非终态）
+    seedRow('3', 'audio_weak', null) // 别的确定性终态
+    seedRow('4', 'no_reference', null, 'aligned') // 不是 unverifiable
+    expect(reopenBudgetTerminalIfChanged(db, 192 * MB, NOW)).toBe(0)
+    expect(reopenBudgetTerminalIfChanged(db, 320 * MB, NOW + 10)).toBe(1)
+    const rows = db.prepare('SELECT item_id, recheck_at, unverifiable_streak FROM subtitle_verify ORDER BY item_id').all() as Array<{ item_id: string; recheck_at: number | null; unverifiable_streak: number }>
+    expect(rows).toEqual([
+      { item_id: '1', recheck_at: NOW + 10, unverifiable_streak: 1 },
+      { item_id: '2', recheck_at: NOW - 5, unverifiable_streak: 0 },
+      { item_id: '3', recheck_at: null, unverifiable_streak: 0 },
+      { item_id: '4', recheck_at: null, unverifiable_streak: 0 },
+    ])
+    const meta = db.prepare('SELECT value FROM meta WHERE key = ?').get(VERIFY_AUDIO_BUDGET_META_KEY) as { value: string }
+    expect(Number(meta.value)).toBe(320 * MB)
+    // 再跑一次（预算没再变）→ 不重复重开
+    expect(reopenBudgetTerminalIfChanged(db, 320 * MB, NOW + 20)).toBe(0)
+  })
+
+  it('非法预算（非正/NaN）不写 meta 不重开', () => {
+    seedRow('1', 'audio_budget', null)
+    expect(reopenBudgetTerminalIfChanged(db, 0, NOW)).toBe(0)
+    expect(reopenBudgetTerminalIfChanged(db, Number.NaN, NOW)).toBe(0)
+    expect(db.prepare('SELECT COUNT(*) c FROM meta WHERE key = ?').get(VERIFY_AUDIO_BUDGET_META_KEY)).toEqual({ c: 0 })
   })
 })

@@ -2,7 +2,11 @@ import type { ScoutDb } from './db.js'
 // verifySweep 只用 `import type` 引本模块，所以这里是**单向**运行时依赖，不会成环。
 // 复用同一个常量而不是各写一份：候选选取与"要不要重检"必须是同一个冷却口径，
 // 否则会出现"选出来了但被 needsRecheck 拒掉"的空转（生产实测：检查 0 / 跳过 20）。
-import { VERIFY_RECHECK_UNVERIFIABLE_MS } from '../subtitleVerify/verifySweep.js'
+import {
+  VERIFY_RECHECK_UNVERIFIABLE_MS,
+  nextUnverifiableRecheckAt,
+} from '../subtitleVerify/verifySweep.js'
+import type { UnverifiableReason } from '../subtitleVerify/verifySubtitle.js'
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
@@ -145,6 +149,12 @@ export interface SubtitleVerifyRow {
   detail: string | null
   /** v49：自动校正补课已评估时刻（毫秒）；NULL=尚未评估。`SELECT *` 会带出该列。 */
   auto_correct_attempted_at?: number | null
+  /** v52（#52）：unverifiable 的机器可读原因码；aligned/shifted 为 NULL。缺失=旧库未迁移。 */
+  reason?: string | null
+  /** v52（#52）：同一字幕文件连续判 unverifiable 的次数（本次算在内）。非 unverifiable 清零。 */
+  unverifiable_streak?: number
+  /** v52（#52）：下次自动复检时刻（毫秒）；NULL=终态（不再周期复检）。 */
+  recheck_at?: number | null
 }
 
 /** Plan C（spec §4.1）：shifted 行 + 媒体标识的 join 行。**刻意不是 `SubtitleVerifyRow` 的
@@ -176,20 +186,26 @@ export interface UpsertVerifyParams {
    *  needsRecheck 会把 NULL 当"无从比较"而判需重检，不会误以为"没变过"。 */
   subtitleHash?: string | null
   detail?: string | null
+  /** #52：unverifiable 的机器可读原因码（仅 unverifiable 有意义，其它档传 null/省略）。 */
+  reason?: UnverifiableReason | null
 }
 
 export class SubtitleVerifyRepo {
   constructor(private db: ScoutDb) {}
 
   /** 落库一次检测结论。同 item 重复检测覆盖旧行（PRIMARY KEY(item_id) 一行一集：
-   *  校验结论是可重算的派生数据，不留历史——需要历史的是决策史 runs 表，不是这里）。 */
+   *  校验结论是可重算的派生数据，不留历史——需要历史的是决策史 runs 表，不是这里）。
+   *
+   *  #52：unverifiable 结论会在写入时算好复检排期 `recheck_at`（NULL=终态）与连续计数
+   *  `unverifiable_streak`；aligned/shifted 清空这三列（有信息的结论不需要周期复检）。 */
   upsertVerifyResult(params: UpsertVerifyParams): void {
     this.db
       .prepare(
         `INSERT INTO subtitle_verify
            (item_id, verdict, offset_ms, score, reference_tier,
-            subtitle_path, subtitle_hash, checked_at, detail, auto_correct_attempted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            subtitle_path, subtitle_hash, checked_at, detail, auto_correct_attempted_at,
+            reason, unverifiable_streak, recheck_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
          ON CONFLICT(item_id) DO UPDATE SET
            verdict = excluded.verdict,
            offset_ms = excluded.offset_ms,
@@ -199,22 +215,52 @@ export class SubtitleVerifyRepo {
            subtitle_hash = excluded.subtitle_hash,
            checked_at = excluded.checked_at,
            detail = excluded.detail,
-           auto_correct_attempted_at = NULL`,
+           auto_correct_attempted_at = NULL,
+           reason = excluded.reason,
+           unverifiable_streak = excluded.unverifiable_streak,
+           recheck_at = excluded.recheck_at`,
       )
       // 刻意**全列无条件覆盖**，不用 COALESCE 保护旧值（对照 libraryRepo.upsertSeries 的
       // 富化语义）：一次新检测是对同一问题的完整重新回答，把上一轮的 offset_ms 留在
       // 一行新的 unverifiable 结论旁边只会造出自相矛盾的行——"没能验证，但偏移量是 2000ms"。
-      .run(
-        params.itemId,
-        params.verdict,
-        params.offsetMs ?? null,
-        params.score ?? null,
-        params.referenceTier ?? null,
-        params.subtitlePath,
-        params.subtitleHash ?? null,
-        params.checkedAt,
-        params.detail ?? null,
-      )
+      .run(...this.verifyParamsToColumns(params))
+  }
+
+  /** 把 upsert 入参折成 13 列参数（#52：含写入时计算的 reason / unverifiable_streak / recheck_at）。 */
+  private verifyParamsToColumns(params: UpsertVerifyParams): unknown[] {
+    let reason: string | null = null
+    let streak = 0
+    let recheckAt: number | null = null
+    if (params.verdict === 'unverifiable') {
+      reason = params.reason ?? null
+      const prev = this.getVerifyResult(params.itemId)
+      const hash = params.subtitleHash ?? null
+      // 只有「同一 item 上一行也是 unverifiable、同一路径、同一个非空哈希」才算连续判不了；
+      // 换字幕（路径/哈希变了）或上一行是 aligned/shifted → 从 1 重新计。
+      const sameFile =
+        prev !== null
+        && prev.verdict === 'unverifiable'
+        && prev.subtitle_path === params.subtitlePath
+        && hash !== null
+        && prev.subtitle_hash === hash
+      const prevStreak = sameFile ? Number(prev.unverifiable_streak ?? 0) : 0
+      streak = prevStreak + 1
+      recheckAt = nextUnverifiableRecheckAt({ reason, streak, checkedAt: params.checkedAt })
+    }
+    return [
+      params.itemId,
+      params.verdict,
+      params.offsetMs ?? null,
+      params.score ?? null,
+      params.referenceTier ?? null,
+      params.subtitlePath,
+      params.subtitleHash ?? null,
+      params.checkedAt,
+      params.detail ?? null,
+      reason,
+      streak,
+      recheckAt,
+    ]
   }
 
   getVerifyResult(itemId: string): SubtitleVerifyRow | null {
@@ -294,9 +340,16 @@ export class SubtitleVerifyRepo {
     if (row === null) return true
     if (row.subtitle_path !== subtitlePath) return true
     if (row.subtitle_hash === null || subtitleHash === null) return true
-    // unverifiable = 无从判定：内容没变也允许冷却窗后重检，否则一次环境故障就永久钉死。
+    // unverifiable = 无从判定：#52 起由写入时算好的 recheck_at 决定排期（NULL=终态不再周期
+    // 复检）。路径/哈希变化已在上面两条先行返回 true——终态不屏蔽「字幕换过要重检」。
     if (row.verdict === 'unverifiable') {
-      return now - Number(row.checked_at ?? 0) >= VERIFY_RECHECK_UNVERIFIABLE_MS
+      if (row.subtitle_hash !== subtitleHash) return true
+      if (row.recheck_at === undefined) {
+        // 兼容未带该列的旧行/旧调用形态：回落旧的 7 天冷却口径。
+        return now - Number(row.checked_at ?? 0) >= VERIFY_RECHECK_UNVERIFIABLE_MS
+      }
+      if (row.recheck_at === null) return false
+      return now >= Number(row.recheck_at)
     }
     return row.subtitle_hash !== subtitleHash
   }

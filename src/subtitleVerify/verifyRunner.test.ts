@@ -139,6 +139,27 @@ describe('verifyRunner（#16/#17：共享校验执行器 + 缺时长探测写回
     expect(logs.some((l) => l.includes('skipped: window') && l.includes('budget 192MB'))).toBe(true)
   })
 
+  it('#52：预算跳过时 onFailure 收到 audio_budget 与说明原话（detail 透传给 verifySubtitle）', async () => {
+    seedFile('/m/big-x.mkv', { size: 8 * 1024 ** 3, duration: 2000 })
+    const { spy, opts } = capturedOpts()
+    const run = createVerifyRunner({
+      db, repo, log,
+      skipEmbeddedTier: () => true,
+      audioTier: () => true,
+      now: () => 5000,
+      verifyRecord: spy as never,
+    })
+    await run('ep-big-x', '/m/big-x.mkv', '/m/big-x.zh-Hans.srt')
+    const seen: Array<{ reason: string; detail?: string }> = []
+    const audio = await opts[0]!.findAudioOffset!('/m/big-x.mkv', spans(), (reason, detail) => {
+      seen.push({ reason, detail })
+    })
+    expect(audio).toBeNull()
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.reason).toBe('audio_budget')
+    expect(seen[0]!.detail).toContain('budget 192MB')
+  })
+
   it('#24：VERIFY_AUDIO_MAX_WINDOW_MB=64 覆盖预算 → 136MB 的 4K 条目被跳过（budget 64MB）', async () => {
     seedFile('/m/mid.mkv', { size: 4 * 1024 ** 3, duration: 2000 }) // ≈136MB
     const { spy, opts } = capturedOpts()

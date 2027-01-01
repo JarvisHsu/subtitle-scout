@@ -204,13 +204,21 @@ export function createVerifyRunner(deps: VerifyRunnerDeps): VerifyRunner {
     const opts: VerifySubtitleOpts = {
       skipEmbeddedTier: deps.skipEmbeddedTier() === true,
       findAudioOffset: audioOn
-        ? (vp, spans) =>
-            findAudioOffset(vp, spans, {
+        ? (vp, spans, onFailure) => {
+            // #52：把「最近一条内部诊断」与结构化失败原因一起带回 verifySubtitle——
+            // onFailure 在 note 之后触发，所以 detail 就是失败瞬间那句原因（如预算跳过）。
+            let lastNote: string | null = null
+            return findAudioOffset(vp, spans, {
               sizeBytes: meta.sizeBytes,
               durationSec,
-              onNote: (msg) => deps.log?.(`verify audio: ${msg}`),
+              onNote: (msg) => {
+                lastNote = msg
+                deps.log?.(`verify audio: ${msg}`)
+              },
+              onFailure: (reason) => onFailure?.(reason, lastNote ?? undefined),
               ...(maxWindowBytes != null ? { maxWindowBytes } : {}),
             })
+          }
         : undefined,
       // v49：只在显式 force 时加键——不传时 opts 对象形状与改动前完全一致。
       ...(runOpts?.force === true ? { force: true } : {}),

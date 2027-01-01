@@ -126,7 +126,7 @@
 
 - GIVEN 自动校正已启用，某条历史记录为 audio 档 shifted，重新校验得到的结论不满足自动校正门槛（如两窗差 501~600ms 或单窗 r 不足）
 - WHEN 巡检运行到该条
-- THEN 字幕原文件不被修改；校验记录不再保留 shifted，而是按自动降级要求改写为 unverifiable（detail 含 low-confidence shifted 与跳过原因），之后按 unverifiable 7 天冷却自动重检；若参考档不是 audio 或已有备份/平移失败，则记录保持 shifted 并补上已评估标记，不再被补课候选反复重检
+- THEN 字幕原文件不被修改；校验记录不再保留 shifted，而是按自动降级要求改写为 unverifiable（detail 含 low-confidence shifted 与跳过原因，reason = low_confidence_shifted），之后按低置信降级要求收口为终态、不再周期复检；若参考档不是 audio 或已有备份/平移失败，则记录保持 shifted 并补上已评估标记，不再被补课候选反复重检
 
 #### Scenario: 非 audio 档或已评估过的 shifted 不补课
 
@@ -148,19 +148,19 @@
 
 ### Requirement: 低置信 audio shifted 自动降级为 unverifiable
 
-自动校正启用时，任何 audio 档 `shifted` 结论若按自动校正门槛判为不适合自动校正（含两窗差 >500ms、单窗强度不足、偏移 <300ms、缺结构化窗口证据等），自动校正执行器 MUST 不动字幕文件，并把该条校验记录改写为 `verdict='unverifiable'`（offset/score 置空、referenceTier 保留 audio、subtitle_path 与 subtitle_hash 沿用或补齐、detail 以 `low-confidence shifted (auto-correct skipped: <原因>);` 开头并保留原 detail）；随后该条按既有 unverifiable 7 天冷却自动重检。该降级 MUST 输出可读日志。非 audio 档 shifted MUST NOT 被降级。
+自动校正启用时，任何 audio 档 `shifted` 结论若按自动校正门槛判为不适合自动校正（含两窗差 >500ms、单窗强度不足、偏移 <300ms、缺结构化窗口证据等），自动校正执行器 MUST 不动字幕文件，并把该条校验记录改写为 `verdict='unverifiable'`（offset/score 置空、referenceTier 保留 audio、subtitle_path 与 subtitle_hash 沿用或补齐、detail 以 `low-confidence shifted (auto-correct skipped: <原因>);` 开头并保留原 detail，reason 写 `low_confidence_shifted`）；该条 MUST 以终态收口（`recheck_at` 为空），不再进入 7 天周期复检。该降级 MUST 输出可读日志。非 audio 档 shifted MUST NOT 被降级。
 
 #### Scenario: 两窗差 600ms 的低置信 audio shifted 自动降级
 
 - GIVEN 自动校正已启用，audio 档 shifted，offset = −4100ms，两窗 −3800/−4400ms（差 600ms > 500ms）
 - WHEN 自动校正判定不适用
-- THEN 不调用平移与重检；校验记录写入 unverifiable，detail 含 `low-confidence shifted` 与 `audio windows disagree`；日志含 `downgraded to unverifiable`
+- THEN 不调用平移与重检；校验记录写入 unverifiable（reason = low_confidence_shifted），detail 含 `low-confidence shifted` 与 `audio windows disagree`；日志含 `downgraded to unverifiable`
 
 #### Scenario: 缺结构化窗口证据的旧 audio shifted 也降级
 
 - GIVEN 自动校正已启用，audio 档 shifted 但 outcome 无 audio.windows 证据
 - WHEN 自动校正判定不适用
-- THEN 不修改字幕文件；记录改写为 unverifiable 并保留原因（no structured audio window evidence）
+- THEN 不修改字幕文件；记录改写为 unverifiable 并保留原因（no structured audio window evidence，reason = low_confidence_shifted）
 
 #### Scenario: 非 audio 档不降级
 

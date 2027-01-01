@@ -228,6 +228,7 @@ describe('autoCorrectShifted（#18 自动校正执行器）', () => {
       subtitlePath: '/m/v.zh-Hans.srt',
       subtitleHash: 'newhash',
       detail: expect.stringContaining('auto-correct applied offset=-3800ms; recheck failed: boom'),
+      reason: 'recheck_failed',
     }))
     expect(logs.some((l) => l.includes('-> unverifiable (recheck failed: boom)'))).toBe(true)
   })
@@ -278,6 +279,7 @@ describe('autoCorrectShifted（#18 自动校正执行器）', () => {
       subtitlePath: '/m/v.zh-Hans.srt',
       subtitleHash: 'h1',
       detail: expect.stringContaining('low-confidence shifted (auto-correct skipped: audio windows disagree'),
+      reason: 'low_confidence_shifted',
     }))
     expect(logs.some((l) => l.includes('downgraded to unverifiable'))).toBe(true)
   })

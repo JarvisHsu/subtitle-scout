@@ -179,6 +179,93 @@ export const VERIFY_SWEEP_META_KEY = 'last_verify_sweep_at'
  */
 export const VERIFY_RECHECK_UNVERIFIABLE_MS = 7 * 24 * 3_600_000
 
+/**
+ * #52（C5 收口，2027-01-01）：`unverifiable` 的**确定性终态原因码**。
+ *
+ * 这些原因下，同一字幕、同一环境再跑一次必然得到同一结论（预算不够 / 没有对话窗 / 证据不足 /
+ * 解码超时 / 字幕无 cue / 分数不够 / 不同剪辑 / 低置信降级）——7 天冷却复检纯属白烧，
+ * 写入即收口为终态（`recheck_at` 为空），不再被巡检选中。终态不是删行：原因、detail 都留着
+ * 可复核；字幕文件换了（路径/哈希变化）`needsRecheck` 仍会重新开案，部署预算调大时
+ * 预算类终态由 `reopenBudgetTerminalIfChanged` 自动重开。
+ */
+export const UNVERIFIABLE_TERMINAL_REASONS: ReadonlySet<string> = new Set([
+  'no_cues',
+  'low_score',
+  'different_cut',
+  'audio_budget',
+  'audio_no_window',
+  'audio_weak',
+  'audio_decode',
+  'low_confidence_shifted',
+])
+
+/** #52：环境型原因（无参考源 / 音频档总预算耗尽 / 抛错 / 重检失败）允许的自动复检次数上限。
+ *  连续判不了超过它 → 收口为终态（`recheck_at = NULL`），不再随 7 天冷却滚动空转。 */
+export const VERIFY_UNVERIFIABLE_MAX_RECHECKS = 2
+
+/**
+ * #52：算出写入一条 unverifiable 结论后的下次自动复检时刻；返回 null = 终态。
+ *
+ * `streak` = 同一字幕文件连续写入 unverifiable 的次数（本次算在内，从 1 起）。确定性原因
+ * 直接终态；环境型原因排 `checkedAt + 7 天`，但 `streak > VERIFY_UNVERIFIABLE_MAX_RECHECKS`
+ * （即第 3 次仍判不了）就收口。
+ */
+export function nextUnverifiableRecheckAt(opts: {
+  reason: string | null | undefined
+  streak: number
+  checkedAt: number
+}): number | null {
+  if (opts.reason != null && UNVERIFIABLE_TERMINAL_REASONS.has(opts.reason)) return null
+  if (opts.streak > VERIFY_UNVERIFIABLE_MAX_RECHECKS) return null
+  return opts.checkedAt + VERIFY_RECHECK_UNVERIFIABLE_MS
+}
+
+/** meta 键：上次生效的音频窗口字节预算（#52 预算变化自动重开用）。 */
+export const VERIFY_AUDIO_BUDGET_META_KEY = 'verify_audio_budget_bytes'
+
+/**
+ * #52：部署生效的音频窗口字节预算变了 → 把 `reason='audio_budget'` 的终态行重开一次。
+ *
+ * 语义：预算没变 → 什么都不做；meta 里还没记录（新部署/刚升级）→ 只写基线不重开（存量行由
+ * 迁移 v52 回填的复检排期处理）；记录过且与当前不同（调大或调小）→ `recheck_at = now`、
+ * `unverifiable_streak = 1`，下一轮巡检按新预算重新校验一次（仍超预算 → 再落终态）。
+ * 返回重开的行数（调用方据此记一行日志）。
+ */
+export function reopenBudgetTerminalIfChanged(
+  db: SweepDb,
+  currentBudgetBytes: number,
+  now: number,
+  metaKey: string = VERIFY_AUDIO_BUDGET_META_KEY,
+): number {
+  if (!Number.isFinite(currentBudgetBytes) || currentBudgetBytes <= 0) return 0
+  const hasTable = db
+    .prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'subtitle_verify'")
+    .get()
+  if (hasTable === undefined) return 0
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(metaKey) as { value?: string } | undefined
+  const prev = row?.value !== undefined ? Number(row.value) : null
+  const writeMeta = (): void => {
+    db.prepare(
+      `INSERT INTO meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(metaKey, String(Math.round(currentBudgetBytes)))
+  }
+  if (prev === null || !Number.isFinite(prev)) {
+    writeMeta()
+    return 0
+  }
+  if (prev === Math.round(currentBudgetBytes)) return 0
+  const res = db
+    .prepare(
+      `UPDATE subtitle_verify
+          SET recheck_at = ?, unverifiable_streak = 1
+        WHERE verdict = 'unverifiable' AND reason = 'audio_budget' AND recheck_at IS NULL`,
+    )
+    .run(now) as { changes?: number } | undefined
+  writeMeta()
+  return Number(res?.changes ?? 0)
+}
+
 /** 一个候选：条目 id + 片源路径 + 待检字幕路径。 */
 export interface VerifyCandidate {
   itemId: string
@@ -323,7 +410,8 @@ export function selectVerifyCandidatesFromFiles(
     : ''
   const rows = db
     .prepare(
-      // `unverifiable` 不永久排除：冷却窗过了要能重检（见 VERIFY_RECHECK_UNVERIFIABLE_MS 的论证）。
+      // `unverifiable` 不永久排除：到点要能重检（#52：由写入时算好的 `recheck_at` 决定排期；
+      // 终态行 `recheck_at IS NULL` 永不入选，见 nextUnverifiableRecheckAt）。
       // `aligned` / `shifted` 默认排除——它们是有信息的结论。唯一例外是 v49 的补课：
       // 自动校正开启时，未评估过自动校正的 audio 档 shifted 旧记录重回候选（见 opts 注释）。
       `SELECT CAST(f.id AS TEXT) AS item_id, f.path AS video_path, f.sidecar_langs AS sidecar_langs,
@@ -332,7 +420,7 @@ export function selectVerifyCandidatesFromFiles(
          LEFT JOIN subtitle_verify v ON v.item_id = CAST(f.id AS TEXT)
         WHERE f.sub_status = 'covered'
           AND (v.item_id IS NULL
-               OR (v.verdict = 'unverifiable' AND v.checked_at < ?)${staleShiftedClause})
+               OR (v.verdict = 'unverifiable' AND v.recheck_at IS NOT NULL AND v.recheck_at <= ?)${staleShiftedClause})
         -- #4（2026-12-20）：**新装字幕优先**。原来 ORDER BY f.id：新片装上的字幕排在
         -- 400+ 条存量后面，而开启音频兜底档后每条要 20~40s、一轮只处理十几条（8 分钟预算）
         -- ⇒ 新字幕要等几小时才被校验——与「新加的片尽快拿到正确的字幕」相悖。
@@ -340,7 +428,9 @@ export function selectVerifyCandidatesFromFiles(
         -- DESC 里自动排最后（老数据/没触发过 trigger 的），同刻用 id 兜底保持确定顺序。
         ORDER BY f.covered_at DESC, f.id`,
     )
-    .all(now - VERIFY_RECHECK_UNVERIFIABLE_MS) as Array<{
+    // #52：到点判断改由 `recheck_at <= now` 直接在 SQL 做（不再用 checked_at - 7 天近似）；
+    // 终态行 recheck_at 为 NULL，`NULL <= ?` 为假，自然被排除。
+    .all(now) as Array<{
       item_id: string
       video_path: string
       sidecar_langs: string | null

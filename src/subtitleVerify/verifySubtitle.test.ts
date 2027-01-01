@@ -348,6 +348,9 @@ describe('verifyAndRecord — 检测并落库', () => {
       checked_at: 5000,
       detail: 'ref=embedded: embedded track 0 (500 cues)',
       auto_correct_attempted_at: null,
+      reason: null,
+      unverifiable_streak: 0,
+      recheck_at: null,
     })
   })
 
@@ -578,5 +581,77 @@ describe('#18 · VerifyOutcome.audio 窗口证据透传', () => {
   it('非音频档（embedded 参考源）：不带 audio 字段', async () => {
     const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ref: embeddedRef, offsetMs: 0, score: 1 }))
     expect(r.audio).toBeUndefined()
+  })
+})
+
+// #52（C5 收口）：unverifiable 必须带机器可读原因码；音频兜底尝试过时的 detail/tier 要能区分。
+describe('#52 unverifiable 原因码', () => {
+  it('字幕无 cue → no_cues', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ourSpans: [] }))
+    expect(r).toMatchObject({ verdict: 'unverifiable', reason: 'no_cues' })
+  })
+
+  it('无参考源且未启用音频档 → no_reference（detail 保持 no reference source）', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ ref: null }))
+    expect(r).toMatchObject({
+      verdict: 'unverifiable', reason: 'no_reference', detail: 'no reference source', referenceTier: null,
+    })
+  })
+
+  it('有参考源但分数低于可信门 → low_score', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ score: 0.2, offsetMs: 5000 }))
+    expect(r).toMatchObject({ verdict: 'unverifiable', reason: 'low_score' })
+  })
+
+  it('分数够但偏移显著且低于 shifted 门槛 → different_cut', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ score: 0.8, offsetMs: 5000 }))
+    expect(r).toMatchObject({ verdict: 'unverifiable', reason: 'different_cut' })
+  })
+
+  it('aligned / shifted 不带原因码', async () => {
+    const a = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ score: 1, offsetMs: 0 }))
+    const s = await verifySubtitleAlignment('/v.mkv', '/s.srt', opts({ score: 0.95, offsetMs: 2000 }))
+    expect(a.reason ?? null).toBeNull()
+    expect(s.reason ?? null).toBeNull()
+  })
+
+  it('音频档回调给出原因 + detail → detail 带 audio: 原因、tier=audio、reason 透传', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async (_vp, _spans, onFailure) => {
+        onFailure?.('audio_budget', 'skipped: window ~230MB > budget 192MB')
+        return null
+      },
+    })
+    expect(r.verdict).toBe('unverifiable')
+    expect(r.reason).toBe('audio_budget')
+    expect(r.referenceTier).toBe('audio')
+    expect(r.detail).toBe('no reference source; audio: skipped: window ~230MB > budget 192MB')
+  })
+
+  it('音频档抛错 → audio_error（环境型，不伪装成没参考源）', async () => {
+    const r = await verifySubtitleAlignment('/v.mkv', '/s.srt', {
+      ...opts({ ref: null }),
+      findAudioOffset: async () => { throw new Error('ffmpeg exploded') },
+    })
+    expect(r).toMatchObject({ verdict: 'unverifiable', reason: 'audio_error', referenceTier: null })
+  })
+
+  it('verifyAndRecord 把 reason 落库', async () => {
+    const repo = new SubtitleVerifyRepo(openDb(':memory:'))
+    await verifyAndRecord(repo, 'tmdb:1/s1e1', '/v.mkv', '/s.srt', 5000, {
+      ...opts({ ref: null }),
+      findAudioOffset: async (_vp, _spans, onFailure) => {
+        onFailure?.('audio_weak', 'no reliable window (30s:0ms(r=0.10,p=0.02))')
+        return null
+      },
+    })
+    expect(repo.getVerifyResult('tmdb:1/s1e1')).toMatchObject({
+      verdict: 'unverifiable',
+      reason: 'audio_weak',
+      // 确定性原因（audio_weak）→ 写入即终态
+      recheck_at: null,
+      unverifiable_streak: 1,
+    })
   })
 })

@@ -39,7 +39,13 @@ import type { EmbeddedSubtitleTrack } from '../files/streamProbe.js'
 // S-8（2026-10-26）：「字幕时间轴校验」终于在 daemon 里有了调用者。
 // 此前 runVerifySweep 只有测试在调（生产 0 次），而它的候选查询读的 episodes/movies/subtitles
 // 三张表在生产各 0 行 ⇒ 整套校验从未跑过一次，`subtitle_verify` 恒 0 行，字幕不同步无人发现。
-import { runVerifySweep, shouldRunVerifySweep, VERIFY_SWEEP_META_KEY } from '../subtitleVerify/verifySweep.js'
+import {
+  runVerifySweep,
+  shouldRunVerifySweep,
+  reopenBudgetTerminalIfChanged,
+  VERIFY_SWEEP_META_KEY,
+} from '../subtitleVerify/verifySweep.js'
+import { AUDIO_MAX_WINDOW_BYTES } from '../subtitleVerify/audioAlign.js'
 import { createVerifyRunner } from '../subtitleVerify/verifyRunner.js'
 import { autoCorrectShifted } from '../subtitleVerify/autoCorrect.js'
 import { shiftSubtitleTiming } from '../subtitleVerify/shiftTiming.js'
@@ -4091,6 +4097,21 @@ export class ScoutDaemonV2 {
     this.verifySweepInFlight = true
     const repo = new SubtitleVerifyRepo(this.deps.db)
     const clock = () => this.deps.now?.() ?? Date.now()
+    // #52：音频档开启时，部署的窗口字节预算和上次记录不同 → 自动重开 audio_budget 终态行一次，
+    // 让调大后的预算真正生效（预算没变时此调用不做任何事）。
+    if (this.deps.verifyAudioTier?.() === true) {
+      try {
+        const budget = this.deps.verifyAudioMaxWindowBytes?.() ?? AUDIO_MAX_WINDOW_BYTES
+        const reopened = reopenBudgetTerminalIfChanged(this.deps.db, budget, clock())
+        if (reopened > 0) {
+          this.deps.log(
+            `verify sweep: 音频窗口预算变化，重开 ${reopened} 条预算终态行（新预算 ${Math.round(budget / 1048576)}MB）`,
+          )
+        }
+      } catch (e) {
+        this.deps.log(`warn: verify sweep: 预算变化重开失败（隔离）: ${String(e)}`)
+      }
+    }
     // #16（2026-12-21）：共享校验执行器（与 dashboard 的 correct/revert 重检同一份实现）——
     // 跳过内嵌轨 / 音频档 / 窗口字节预算 / 缺时长探测写回都在 verifyRunner.createVerifyRunner 里。
     const runVerify = createVerifyRunner({

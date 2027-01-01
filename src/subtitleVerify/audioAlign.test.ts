@@ -420,3 +420,79 @@ describe('decodeAudioWindow（ffmpeg 子进程）', () => {
     expect(Date.now() - t0).toBeLessThan(2000)
   })
 })
+
+// #52（C5 收口）：给不出结论时必须有结构化原因码（进 subtitle_verify.reason，供复检策略与审计）。
+describe('#52 onFailure：每条判不了的返回路径都给原因码', () => {
+  const pattern = dialoguePattern()
+
+  it('单窗字节超预算 → audio_budget', async () => {
+    const seen: string[] = []
+    let called = 0
+    const r = await findAudioOffset('/v.mkv', pattern, {
+      sizeBytes: 8 * 1024 ** 3,
+      durationSec: 5000,
+      maxWindowBytes: 64 * 1024 * 1024,
+      decode: async () => { called++; return null },
+      onFailure: (reason) => seen.push(reason),
+    })
+    expect(r).toBeNull()
+    expect(called).toBe(0)
+    expect(seen).toEqual(['audio_budget'])
+  })
+
+  it('没有对话密集窗口 → audio_no_window', async () => {
+    const seen: string[] = []
+    const sparse: SpeechSpan[] = [{ startMs: 20_000, endMs: 21_000 }]
+    const r = await findAudioOffset('/v.mkv', sparse, {
+      decode: async () => null,
+      onFailure: (reason) => seen.push(reason),
+    })
+    expect(r).toBeNull()
+    expect(seen).toEqual(['audio_no_window'])
+  })
+
+  it('解码失败/超时且没有可靠窗 → audio_decode', async () => {
+    const seen: string[] = []
+    const r = await findAudioOffset('/v.mkv', pattern, {
+      decode: async () => null,
+      onFailure: (reason) => seen.push(reason),
+    })
+    expect(r).toBeNull()
+    expect(seen).toEqual(['audio_decode'])
+  })
+
+  it('有窗但证据弱（全静音）→ audio_weak', async () => {
+    const seen: string[] = []
+    const r = await findAudioOffset('/v.mkv', pattern, {
+      decode: async (_p, startSec, durSec) => synthPcm(startSec * 1000, durSec * 1000, () => false),
+      onFailure: (reason) => seen.push(reason),
+    })
+    expect(r).toBeNull()
+    expect(seen).toEqual(['audio_weak'])
+  })
+
+  it('总墙钟预算耗尽且首窗不可靠 → audio_total_budget', async () => {
+    const seen: string[] = []
+    const r = await findAudioOffset('/v.mkv', pattern, {
+      totalBudgetMs: 1,
+      decode: async (_p, startSec, durSec) => {
+        await new Promise((res) => setTimeout(res, 15))
+        return synthPcm(startSec * 1000, durSec * 1000, () => false)
+      },
+      onFailure: (reason) => seen.push(reason),
+    })
+    expect(r).toBeNull()
+    expect(seen).toEqual(['audio_total_budget'])
+  })
+
+  it('有 finding 时不回调 onFailure', async () => {
+    const seen: string[] = []
+    const r = await findAudioOffset('/v.mkv', pattern, {
+      decode: async (_p, startSec, durSec) =>
+        synthPcm(startSec * 1000, durSec * 1000, activeOf(pattern)),
+      onFailure: (reason) => seen.push(reason),
+    })
+    expect(r).not.toBeNull()
+    expect(seen).toEqual([])
+  })
+})

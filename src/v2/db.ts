@@ -141,8 +141,13 @@ CREATE TABLE subtitle_verify (      -- v28（字幕时间轴校验）：检测�
                                     -- NULL=当时算不出（文件读不动）→ needsRecheck 一律判 true
   checked_at INTEGER NOT NULL,
   detail TEXT,                      -- 内部诊断字符串（参考源选中了谁、其余为何落选）
-  auto_correct_attempted_at INTEGER  -- v49：自动校正补课已评估时刻（毫秒）；NULL=尚未评估过自动校正。
+  auto_correct_attempted_at INTEGER, -- v49：自动校正补课已评估时刻（毫秒）；NULL=尚未评估过自动校正。
                                     -- 写新结论（upsertVerifyResult）会清回 NULL，见仓库层注释。
+  reason TEXT,                      -- v52（#52）：unverifiable 的机器可读原因码（audio_budget 等）；
+                                    -- aligned/shifted 为 NULL。见 verifySubtitle.ts 的 UnverifiableReason。
+  unverifiable_streak INTEGER NOT NULL DEFAULT 0, -- v52：同一字幕文件连续判 unverifiable 的次数
+                                    -- （本次算在内，换字幕/非 unverifiable 重置）；>2 后收口为终态。
+  recheck_at INTEGER                -- v52：下次自动复检时刻（毫秒）；NULL=终态（不再周期复检）。
 );
 CREATE INDEX subtitle_verify_verdict ON subtitle_verify(verdict);  -- listShifted 的批量查询
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);  -- schema_version, last_reconcile_at 等
@@ -505,7 +510,11 @@ UPDATE movies SET status_reason = NULL WHERE sub_status IN ('covered','embedded'
   subtitle_path TEXT NOT NULL,
   subtitle_hash TEXT,
   checked_at INTEGER NOT NULL,
-  detail TEXT
+  detail TEXT,
+  auto_correct_attempted_at INTEGER,
+  reason TEXT,
+  unverifiable_streak INTEGER NOT NULL DEFAULT 0,
+  recheck_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS subtitle_verify_verdict ON subtitle_verify(verdict)`,
   // v29（2026-08-01，活动页 hero 秒表"已进行 N 秒"实机冻结）：jobs 加 lease_started_at——
@@ -1737,6 +1746,33 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
       .get()
     if (!exists) return
     db.exec("UPDATE subtitle_verify SET auto_correct_attempted_at = NULL WHERE verdict = 'shifted' AND auto_correct_attempted_at IS NOT NULL")
+  },
+  // v52（#52 长期 unverifiable 收口，2027-01-01）：subtitle_verify 加 reason / unverifiable_streak /
+  // recheck_at。原因码让审计区分「无参考源」与「预算不够/证据不足/解码超时」；recheck_at 让 7 天
+  // 冷却复检有界：确定性原因写入即终态（NULL），环境型原因最多再复检 2 次后收口为终态。
+  //
+  // 存量 unverifiable 行（v0.2.15 及以前，reason 全为空）回填 recheck_at = checked_at + 7 天、
+  // streak = 2，让升级后每条只做一次收口复检：按新检测出的原因落终态（预算/证据类），环境型
+  // 最多再复检一次（streak 3 > 2 → 终态），无需人工改库/点接口。条件式 ADD COLUMN + 条件式
+  // UPDATE（同 v49/v51 口径）；fresh install 的 v28 建表已含这三列，这里逐列检查后跳过。
+  (db) => {
+    const exists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'subtitle_verify'")
+      .get()
+    if (!exists) return
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(subtitle_verify)').all() as Array<{ name: string }>).map((c) => c.name),
+    )
+    if (!columns.has('reason')) db.exec('ALTER TABLE subtitle_verify ADD COLUMN reason TEXT')
+    if (!columns.has('unverifiable_streak')) {
+      db.exec('ALTER TABLE subtitle_verify ADD COLUMN unverifiable_streak INTEGER NOT NULL DEFAULT 0')
+    }
+    if (!columns.has('recheck_at')) db.exec('ALTER TABLE subtitle_verify ADD COLUMN recheck_at INTEGER')
+    db.exec(
+      `UPDATE subtitle_verify
+          SET unverifiable_streak = 2, recheck_at = checked_at + 604800000
+        WHERE verdict = 'unverifiable' AND reason IS NULL AND recheck_at IS NULL AND unverifiable_streak = 0`,
+    )
   },
 ]
 

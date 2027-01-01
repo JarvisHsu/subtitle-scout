@@ -1,0 +1,22 @@
+# Tasks: unverifiable-closure (#52 / C5)
+
+- [x] 1.1 `audioAlign.ts`：`AudioAlignFailureReason` + `onFailure` 回调（5 条 null 返回路径各打原因码）
+- [x] 1.2 `verifySubtitle.ts`：`UnverifiableReason` / `VerifyOutcome.reason` / `unverifiable()` 带 reason；`findAudioOffset` 回调透传；音频失败 detail 带 `audio:` 与 tier=audio；low_score / different_cut / no_cues / no_reference / audio_error 各分支
+- [x] 1.3 `verifyRunner.ts`：`onNote` 捕获最近说明 + `onFailure` 转 `(reason, detail)`
+- [x] 1.4 `verifySweep.ts`：终态原因集合、复检上限 2、`nextUnverifiableRecheckAt`、候选 SQL 改 `recheck_at <= now`、`reopenBudgetTerminalIfChanged`
+- [x] 1.5 `subtitleVerifyRepo.ts`：行类型 + reason 参数；upsert 计算 streak / recheck_at；needsRecheck 按 recheck_at（保留路径/哈希优先）
+- [x] 1.6 `db.ts`：迁移 v52（schema 48→49：reason / unverifiable_streak / recheck_at + 存量回填）；终态注释块与 v28 建表同步
+- [x] 1.7 `autoCorrect.ts`：降级 reason=low_confidence_shifted；重检失败兜底 reason=recheck_failed
+- [x] 1.8 `daemonV2.ts`：维护拍音频档开启时调 `reopenBudgetTerminalIfChanged` 并记日志
+- [x] 2.1 `audioAlign.test.ts`：5 种失败原因回调
+- [x] 2.2 `verifySubtitle.test.ts`：reason 断言与 detail/tier 断言
+- [x] 2.3 `verifyRunner.test.ts`：onFailure+onNote 透传
+- [x] 2.4 `subtitleVerifyRepo.test.ts`：行形状 + 终态/排期/上限/换字幕重置/needsRecheck
+- [x] 2.5 `verifySweep.test.ts`：候选按 recheck_at（到期/未到期/终态） + reopen 函数
+- [x] 2.6 `autoCorrect.test.ts`：reason 断言
+- [x] 2.7 `db.test.ts`：schema '49'、列形状、v52 迁移回填
+- [x] 3.1 `docs/PRODUCT.md` / `docs/capability-matrix.md` / `docs/manual.md`（如有冷却描述）
+- [ ] 3.2 ops `capability-audit.py`：原因分布 + 终态/待复检口径；ops README v0.2.16
+- [x] 3.3 `tsc` + 相关 vitest + 全量基线（Windows 平台差异除外）
+- [ ] 4.1 归档随 PR；PR 合流；发布 v0.2.16；115 部署（直拉镜像）
+- [ ] 4.2 线上回归：不手工触发，下一轮 sweep 自动收口存量 unverifiable；重跑审计读数写入矩阵；issue #52/#56 评论关闭
