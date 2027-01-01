@@ -43,6 +43,7 @@ import {
   runVerifySweep,
   shouldRunVerifySweep,
   reopenBudgetTerminalIfChanged,
+  pruneOrphanVerifyRows,
   VERIFY_SWEEP_META_KEY,
 } from '../subtitleVerify/verifySweep.js'
 import { AUDIO_MAX_WINDOW_BYTES } from '../subtitleVerify/audioAlign.js'
@@ -4083,6 +4084,16 @@ export class ScoutDaemonV2 {
    * （否则一次校验就能把 24h 巡检闸的判定拖到几十分钟之后）。失败只记一行日志。
    */
   private maybeVerifySweep(now: number): void {
+    // #60（#52 线上补漏）：先清孤儿校验记录（item 已不在 files 的行）——它们进不了候选，
+    // 留着只会让「到期未复检 / ≥7 天」的审计读数永远降不下来。与巡检是否到点无关，每拍都清。
+    try {
+      const pruned = pruneOrphanVerifyRows(this.deps.db)
+      if (pruned > 0) {
+        this.deps.log(`verify sweep: 清理孤儿校验记录 ${pruned} 条（item 已不在 files）`)
+      }
+    } catch (e) {
+      this.deps.log(`warn: verify sweep: 清理孤儿校验记录失败（隔离）: ${String(e)}`)
+    }
     const last = this.lastVerifySweepAt || this.readLastVerifySweepAt()
     const due = shouldRunVerifySweep({
       enabled: this.deps.verifySweepEnabled?.() ?? false,

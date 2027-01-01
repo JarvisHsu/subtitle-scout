@@ -9,6 +9,7 @@ import {
   VERIFY_RECHECK_UNVERIFIABLE_MS,
   VERIFY_AUDIO_BUDGET_META_KEY,
   reopenBudgetTerminalIfChanged,
+  pruneOrphanVerifyRows,
   runVerifySweep,
   VERIFY_SWEEP_MAX_ITEMS,
   VERIFY_SWEEP_BUDGET_MS,
@@ -801,5 +802,45 @@ describe('#52 reopenBudgetTerminalIfChanged', () => {
     expect(reopenBudgetTerminalIfChanged(db, 0, NOW)).toBe(0)
     expect(reopenBudgetTerminalIfChanged(db, Number.NaN, NOW)).toBe(0)
     expect(db.prepare('SELECT COUNT(*) c FROM meta WHERE key = ?').get(VERIFY_AUDIO_BUDGET_META_KEY)).toEqual({ c: 0 })
+  })
+})
+
+// #60（#52 线上补漏）：清理 subtitle_verify 孤儿行（item_id 已不在 files）。
+describe('#60 pruneOrphanVerifyRows', () => {
+  let db: ScoutDb
+  beforeEach(() => { db = openDb(':memory:') })
+
+  const seedFile = (id: number, p: string): void => {
+    db.prepare(
+      `INSERT INTO files (id, path, dir, filename, size, mtime, updated_at, sub_status) VALUES (?,?,?,?,?,?,?,?)`,
+    ).run(id, p, p.replace(/\/[^/]+$/, ''), p.split('/').pop()!, 1000, 1000, 1000, 'covered')
+  }
+  const seedVerify = (id: string, verdict = 'unverifiable'): void => {
+    db.prepare(`INSERT INTO subtitle_verify (item_id, verdict, subtitle_path, checked_at) VALUES (?,?,?,?)`)
+      .run(id, verdict, '/m/x.srt', 1000)
+  }
+
+  it('有 files 行的记录保留，孤儿行被删除并返回删除条数', () => {
+    seedFile(1, '/m/a.mkv')
+    seedVerify('1')
+    seedVerify('999') // 孤儿
+    expect(pruneOrphanVerifyRows(db)).toBe(1)
+    const left = (db.prepare('SELECT item_id FROM subtitle_verify ORDER BY item_id').all() as Array<{ item_id: string }>).map((r) => r.item_id)
+    expect(left).toEqual(['1'])
+    // 幂等：再跑一次无事发生
+    expect(pruneOrphanVerifyRows(db)).toBe(0)
+  })
+
+  it('files 为 0 行时不动任何校验记录（空库/迁移中保护）', () => {
+    seedVerify('1')
+    expect(pruneOrphanVerifyRows(db)).toBe(0)
+    expect(db.prepare('SELECT COUNT(*) c FROM subtitle_verify').get()).toEqual({ c: 1 })
+  })
+
+  it('没有 files 表时返回 0、不抛错', () => {
+    db.exec('DROP TABLE files')
+    seedVerify('1')
+    expect(pruneOrphanVerifyRows(db)).toBe(0)
+    expect(db.prepare('SELECT COUNT(*) c FROM subtitle_verify').get()).toEqual({ c: 1 })
   })
 })

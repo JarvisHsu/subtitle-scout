@@ -266,6 +266,32 @@ export function reopenBudgetTerminalIfChanged(
   return Number(res?.changes ?? 0)
 }
 
+/**
+ * #60（#52 线上补漏）：清理 `subtitle_verify` 的**孤儿行**——`item_id` 在 `files` 里已不存在。
+ *
+ * 生产实测（v0.2.16 上线后）：367 条 unverifiable 里到期的 12 条（item 157/158/161–169/441）
+ * 在 `files` 里没有对应行（历史删除/改号的残留）；巡检候选从 `files` 出发 LEFT JOIN，孤儿行
+ * 永远进不了候选 → 每 7 天到期统计恒显示 12 条、永远「到期未复检」。`deleteForItem` 早就存在
+ * 但生产没有周期调用点，这里补上自动集合清理（同口径：不留孤儿结论）。
+ *
+ * 守门：`files` 表不存在或为 0 行时不动（空库/迁移中不能把全部校验记录当孤儿）；返回删除条数。
+ */
+export function pruneOrphanVerifyRows(db: SweepDb): number {
+  const hasFiles = db
+    .prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'files'")
+    .get()
+  if (hasFiles === undefined) return 0
+  const total = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c?: number } | undefined
+  if (!Number(total?.c ?? 0)) return 0
+  const res = db
+    .prepare(
+      `DELETE FROM subtitle_verify
+        WHERE NOT EXISTS (SELECT 1 FROM files f WHERE CAST(f.id AS TEXT) = subtitle_verify.item_id)`,
+    )
+    .run() as { changes?: number } | undefined
+  return Number(res?.changes ?? 0)
+}
+
 /** 一个候选：条目 id + 片源路径 + 待检字幕路径。 */
 export interface VerifyCandidate {
   itemId: string
